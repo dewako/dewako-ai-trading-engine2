@@ -13,6 +13,7 @@ BUILTIN_DIRECTIONS: dict[str, tuple[str, ...]] = {
     "Mean Reversion": ("LONG", "SHORT"),
     "AI Strategy": ("LONG", "SHORT"),
     "Dewako ETH": ("LONG",),
+    "Plumbing Test": ("LONG",),
 }
 
 

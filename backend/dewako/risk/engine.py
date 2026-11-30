@@ -19,6 +19,15 @@ from dewako.risk.sizing import REL_TOL, SizingError, executable_entry_quantity, 
 NON_HUMAN_ACTORS = {"ai", "strategy", "bot", "system-ai"}
 
 
+class BotRiskOverride(BaseModel):
+    """Owner-set, per bot, PAPER only: the two per-bot limits (loss streak, cooldown). Every account-wide limit stays shared and cannot be
+    overridden. Used to let a paper test bot keep cycling without loosening the limits of any other bot; never applied to LIVE."""
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_consecutive_losses: int = Field(ge=1)
+    cooldown_minutes: int = Field(ge=0)
+
+
 class RiskLimits(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -35,6 +44,7 @@ class RiskLimits(BaseModel):
     min_confidence: float = Field(0.5, ge=0, le=1)
     block_minutes_before_high_impact_event: int = Field(15, ge=0)
     require_stop_loss: bool = True
+    paper_bot_overrides: dict[str, BotRiskOverride] = Field(default_factory=dict)   # bot_id -> its own streak/cooldown limits (PAPER only)
 
 
 class RiskContext(BaseModel):
@@ -48,6 +58,8 @@ class RiskContext(BaseModel):
     last_loss_at: Optional[datetime] = None
     minutes_to_high_impact_event: Optional[int] = None
     now: datetime = Field(default_factory=utcnow)
+    bot_id: Optional[str] = None          # whose loss streak / last loss these are (per bot since 1 Dec 2026)
+    environment: Optional[str] = None
 
 
 class RiskEngine:
@@ -174,9 +186,13 @@ class RiskEngine:
             why.append("maximum open positions reached")
         if ctx.exposure_pct >= lim.max_exposure_pct:
             why.append("maximum exposure reached")
-        if ctx.consecutive_losses >= lim.max_consecutive_losses:
+        streak_max, cooldown = lim.max_consecutive_losses, lim.cooldown_minutes
+        o = lim.paper_bot_overrides.get(ctx.bot_id) if ctx.bot_id and ctx.environment == "PAPER" else None
+        if o is not None:                                   # the owner's per-bot paper limits; never LIVE
+            streak_max, cooldown = o.max_consecutive_losses, o.cooldown_minutes
+        if ctx.consecutive_losses >= streak_max:
             why.append("maximum consecutive losses reached")
-        if ctx.last_loss_at and ctx.now - ctx.last_loss_at < timedelta(minutes=lim.cooldown_minutes):
+        if ctx.last_loss_at and ctx.now - ctx.last_loss_at < timedelta(minutes=cooldown):
             why.append("cooldown after loss")
         if (ctx.minutes_to_high_impact_event is not None
                 and 0 <= ctx.minutes_to_high_impact_event <= lim.block_minutes_before_high_impact_event):
