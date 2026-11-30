@@ -334,6 +334,9 @@ class Application:
                 if any((not isinstance(v, (int, float))) or not math.isfinite(v) for v in vals) or r["current_equity"] <= 0 or r["peak_equity"] < r["current_equity"] - 1e-9 \
                         or r["consecutive_losses"] < 0:
                     bad.append(f"risk scope {r['scope']} has invalid values")
+            for r in c.execute("SELECT bot_id, consecutive_losses FROM bot_risk_state"):
+                if not isinstance(r["consecutive_losses"], int) or r["consecutive_losses"] < 0:
+                    bad.append(f"bot {r['bot_id']} has an invalid loss streak")
         return bad
 
     # ------------------------------------------------------------------ workers

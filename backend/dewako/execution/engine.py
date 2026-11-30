@@ -564,7 +564,7 @@ class ExecutionEngine:
         try:
             if equity is None:
                 raise KeyError("no equity source for this scope")
-            self.risk_state.record_trade_result(scope, pnl, equity)
+            self.risk_state.record_trade_result(scope, pnl, equity, bot_id=o["bot_id"])
         except KeyError:
             self.safety.set_risk_healthy(False, by="execution")  # a realised result we could not record: block until a human looks
             log.error("risk state could not be updated after a closing fill; trading blocked")

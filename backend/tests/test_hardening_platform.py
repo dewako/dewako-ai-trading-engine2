@@ -405,7 +405,7 @@ def test_bot_tick_end_to_end_paper_and_is_idempotent():
 
 def test_bot_tick_risk_rejection_persisted_and_no_order():
     db, path, pa, eng, runner, bot = _paper_bot()
-    RiskStateStore(db).record_trade_result("PAPER", -400.0, 9_600.0)  # 4% down: beyond the 3% daily limit
+    RiskStateStore(db).record_trade_result("PAPER", -400.0, 9_600.0, bot_id="b")  # 4% down: beyond the 3% daily limit
     r = run(runner.tick(bot))
     assert r.outcome == "RISK_REJECTED"
     with db.read() as c:
