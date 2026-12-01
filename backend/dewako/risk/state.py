@@ -1,5 +1,10 @@
 """Durable risk counters. Daily loss, drawdown, loss streak and cooldown survive a restart.
 
+Account-wide (per scope): equity, daily loss, drawdown, open positions, exposure, correlated risk: one wallet, one set of limits.
+Per bot (owner decision, 1 Dec 2026): the loss streak and the cooldown after a loss. A bot's losing trades latch and pause only that bot,
+so a paper test bot that loses its fees cannot block another bot's entries. The scope-level streak columns are still written (history,
+reports) but no longer decide anything.
+
 The RiskContext handed to the Risk Engine is built from these rows plus the positions table, not from caller-supplied
 numbers, so a restart (or a careless caller) cannot reset them.
 """
@@ -43,11 +48,22 @@ class RiskStateStore:
             c.execute("UPDATE risk_state SET current_equity=?, peak_equity=CASE WHEN peak_equity > ? THEN peak_equity ELSE ? END, updated_at=? WHERE scope=?",
                       (equity, equity, equity, now_iso(), scope))
 
-    def record_trade_result(self, scope: str, pnl: float, equity: float, now: Optional[datetime] = None, conn=None) -> None:
+    def record_trade_result(self, scope: str, pnl: float, equity: float, now: Optional[datetime] = None, conn=None, *,
+                            bot_id: str) -> None:
+        """A closed trade's realised result. `bot_id` is required: the loss streak and cooldown belong to the bot that traded."""
         now = now or utcnow()
+        if not bot_id:
+            raise ValueError("record_trade_result needs the bot_id that closed the trade")
 
         def run(c):
             self._roll(c, scope, now)
+            if pnl < 0:
+                c.execute("INSERT INTO bot_risk_state(bot_id,consecutive_losses,last_loss_at,updated_at) VALUES (?,1,?,?) "
+                          "ON CONFLICT(bot_id) DO UPDATE SET consecutive_losses=bot_risk_state.consecutive_losses+1, "
+                          "last_loss_at=excluded.last_loss_at, updated_at=excluded.updated_at", (bot_id, now.isoformat(), now_iso()))
+            elif pnl > 0:
+                c.execute("INSERT INTO bot_risk_state(bot_id,consecutive_losses,updated_at) VALUES (?,0,?) "
+                          "ON CONFLICT(bot_id) DO UPDATE SET consecutive_losses=0, updated_at=excluded.updated_at", (bot_id, now_iso()))
             if pnl < 0:
                 c.execute("UPDATE risk_state SET consecutive_losses=consecutive_losses+1, last_loss_at=? WHERE scope=?", (now.isoformat(), scope))
             elif pnl > 0:
@@ -61,13 +77,16 @@ class RiskStateStore:
                 run(c)
 
     def context(self, scope: str, bot_id: str, environment: str, now: Optional[datetime] = None, symbol: Optional[str] = None) -> RiskContext:
-        """Open-position figures cover the whole environment (every bot), because the limits are account-level.
+        """Open-position figures cover the whole environment (every bot), because the limits are account-level; the loss streak and the
+        last loss are this bot's own (bot_risk_state; a bot that never closed a trade has none).
+
         `correlated_risk_pct` is the capital currently at risk (entry to stop) across open positions in the same correlation group as `symbol`;
         every symbol is one group unless `correlation_groups` says otherwise (conservative: assume everything moves together)."""
         now = now or utcnow()
         with self.db.tx() as c:
             self._roll(c, scope, now)
             r = c.execute("SELECT * FROM risk_state WHERE scope=?", (scope,)).fetchone()
+            b = c.execute("SELECT consecutive_losses, last_loss_at FROM bot_risk_state WHERE bot_id=?", (bot_id,)).fetchone()
             pos = [dict(p) for p in c.execute("SELECT symbol, quantity, average_price, entry_price, stop_loss FROM positions "
                                               "WHERE environment=? AND status<>'CLOSED'", (environment,))]
         eq = r["current_equity"]
@@ -84,5 +103,6 @@ class RiskStateStore:
             at_risk += p["quantity"] * max(risk_per_unit, 0.0)
         return RiskContext(equity=eq, daily_pnl_pct=daily, drawdown_pct=max(dd, 0.0), open_positions=len(pos),
                            exposure_pct=notional / eq * 100 if eq else 100.0, correlated_risk_pct=at_risk / eq * 100 if eq else 100.0,
-                           consecutive_losses=r["consecutive_losses"],
-                           last_loss_at=datetime.fromisoformat(r["last_loss_at"]) if r["last_loss_at"] else None, now=now)
+                           consecutive_losses=b["consecutive_losses"] if b else 0,
+                           last_loss_at=datetime.fromisoformat(b["last_loss_at"]) if b and b["last_loss_at"] else None, now=now,
+                           bot_id=bot_id, environment=environment)

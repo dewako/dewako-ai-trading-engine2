@@ -3,6 +3,8 @@
 #   First time / update:   powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action setup
 #   Check on it:           powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action status
 #   Stop it:               powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action stop
+#   Live vs backtest:      powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action verify   (read-only)
+#   Paper test bot:        ... -Action testbot [-Step report|start|stop|baseline]   (report is read-only; see docs/PAPER_TEST_BOT.md)
 #   (-Action run is what the scheduled task calls, -Action watchdog what the watchdog task calls every 5 minutes,
 #    -Action selftest what CI runs under Windows PowerShell 5.1 and PowerShell 7; you do not need to run them yourself.)
 #
@@ -11,12 +13,14 @@
 #   3. creates a virtualenv with the exact versions CI tests (constraints-test.txt)
 #   4. keeps all state OUTSIDE the repo in <Root>\paper-state (database, logs, secrets) so git updates never touch it
 #   5. registers a scheduled task "Dewako Paper" that starts the app at logon, and "Dewako Paper Watchdog" that checks it every
-#      5 minutes and starts it again if no engine process is left (every check is written to paper-state\logs\watchdog.log)
+#      5 minutes and starts it again if no engine process is left, or restarts an engine that made no bot decision for over
+#      4h15m (every check is written to paper-state\logs\watchdog.log; a stale restart is marked ALERT)
 #   6. starts it, creates the first admin, creates + enables bot "dewako-eth-paper" (Dewako ETH 1.0, ETH/USDT, 4h, PAPER)
 #   7. stops this PC from sleeping or hibernating on AC power
 #   8. verifies: the app is healthy, live Binance data gives the 1,210 candles the strategy needs, the bot is enabled
 param(
-    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest")] [string]$Action = "setup",
+    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest", "verify", "testbot")] [string]$Action = "setup",
+    [ValidateSet("report", "start", "stop", "baseline")] [string]$Step = "report",   # testbot only
     [string]$Root = "C:\Users\Dewako\Documents\DEWAKO-AI",
     [string]$TestUrl = "",         # selftest only: a local HTTP server serving rows0.json / rows1.json / rows2.json (CI starts one)
     [switch]$TestTasks             # selftest only (CI): also register a throw-away watchdog task, read it back, and remove it
@@ -32,6 +36,8 @@ $Task    = "Dewako Paper"
 $Watch   = "Dewako Paper Watchdog"
 $Logs    = Join-Path $State "logs"
 $BotId   = "dewako-eth-paper"
+$TestBot = "plumbing-test"         # Plumbing Test 0.1: paper-only schedule bot that exercises the order path (docs/PAPER_TEST_BOT.md)
+$TestOverride = @{ max_consecutive_losses = 50; cooldown_minutes = 0 }
 
 function Say($m)  { Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "ok  $m" -ForegroundColor Green }
@@ -81,13 +87,41 @@ function Compare-Counts([int]$api, [int]$db, [int]$cap) {
     if ($api -eq $expect) { return "" }
     return "MISMATCH: the API lists $api, the database has $db" + $(if ($db -gt $cap) { " (the API shows the latest $cap)" } else { "" })
 }
-# D2: what the watchdog does. It never stops a running engine process (an order transition could be cut in half); it only starts
-# the task when no engine process is left.
-function Watchdog-Decision([bool]$apiUp, [int]$engineProcs, [string]$taskState) {
+# D2: what the watchdog does. It never stops an engine that is still making bot decisions (an order transition could be cut in half);
+# it starts the task when no engine process is left. D4 (paper run, 27 Nov 2026): an engine whose workers had all died kept answering
+# /health/live for 18 hours, so "answering" is not enough. With owner approval, an engine process with no bot decision for more than
+# $StaleMinutes (one 4h candle + 15 min) is stopped and started again, and the watchdog log says so with ALERT.
+$StaleMinutes = 255
+function Watchdog-Decision([bool]$apiUp, [int]$engineProcs, [string]$taskState, [double]$decisionAgeMin = -1) {
+    if ($engineProcs -gt 0 -and $decisionAgeMin -gt $StaleMinutes) { return "restart-stale" }
     if ($apiUp) { return "alive" }
     if ($engineProcs -gt 0) { return "wait" }              # starting up, or hung: logged, not touched
     if ($taskState -eq "Running") { return "restart-stuck" }  # the task's PowerShell host outlived the engine
     return "restart"
+}
+# Minutes since the bot's newest decision line ("... dewako.bots: bot ... bar ...") in the current engine log; an engine that has not
+# logged one yet counts from its log's start. -1 = unknown (no log): never a reason to restart.
+function Decision-Age([string[]]$lines, [datetime]$logStart, [datetime]$now) {
+    if ($null -eq $logStart -or $logStart -eq [datetime]::MinValue) { return -1 }
+    $ref = $logStart
+    $last = @($lines | Where-Object { $_ -match "^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d.* dewako\.bots: " }) | Select-Object -Last 1
+    if ($last) {
+        $t = [datetime]::ParseExact($last.Substring(0, 19), "yyyy-MM-dd HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
+        if ($t -gt $ref) { $ref = $t }
+    }
+    return [Math]::Round(($now - $ref).TotalMinutes, 1)
+}
+function Current-Decision-Age {
+    $f = Get-ChildItem (Join-Path $Logs "engine-*.log") -ErrorAction SilentlyContinue | Where-Object Name -notlike "*.out.log" |
+         Sort-Object LastWriteTime | Select-Object -Last 1
+    if (-not $f) { return -1 }
+    return Decision-Age @(Get-Content $f.FullName -Tail 5000) $f.CreationTime (Get-Date)
+}
+function Stop-Engine {
+    Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+    Start-Sleep 2
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -like "*uvicorn dewako.api.main:app*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }   # the venv launcher may take its child with it
 }
 function Register-Watchdog([string]$name, [string]$self, [string]$root) {
     $a = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$self`" -Action watchdog -Root `"$root`""
@@ -117,7 +151,142 @@ function Login($s) {
     return @{ Authorization = "Bearer $t" }
 }
 
+
+# ------------------------------------------------------------------------------------------------------------- testbot helpers
+# Pure functions (no API, no files): the selftest runs them in CI.
+# The limits with the test bot's own streak/cooldown override set; every other field is kept exactly. $null if the engine does not know
+# per-bot overrides (an engine without PR #44): the caller fails closed.
+function Testbot-Limits($limits) {
+    if ($null -eq $limits -or -not ($limits.PSObject.Properties.Name -contains "paper_bot_overrides")) { return $null }
+    $copy = $limits | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+    if ($null -eq $copy.paper_bot_overrides) { $copy.paper_bot_overrides = New-Object psobject }
+    $copy.paper_bot_overrides | Add-Member -NotePropertyName $TestBot -NotePropertyValue ([pscustomobject]$TestOverride) -Force
+    return $copy
+}
+# The limits as JSON with paper_bot_overrides removed: two limits are "the same except overrides" when these strings are equal.
+function Limits-WithoutOverrides($limits) {
+    $copy = $limits | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+    $copy.PSObject.Properties.Remove("paper_bot_overrides")
+    $names = @($copy.PSObject.Properties.Name | Sort-Object)
+    return ($names | ForEach-Object { "$_=$($copy.$_ | ConvertTo-Json -Compress -Depth 4)" }) -join ";"
+}
+function Testbot-OverrideOk($limits) {
+    $o = $limits.paper_bot_overrides.$TestBot
+    return ($null -ne $o -and [int]$o.max_consecutive_losses -eq $TestOverride.max_consecutive_losses -and [int]$o.cooldown_minutes -eq $TestOverride.cooldown_minutes)
+}
+# "" when the bot row is exactly the test bot's configuration, else what differs.
+function Testbot-RowProblem($row) {
+    if ($null -eq $row) { return "the bot does not exist" }
+    $want = [ordered]@{ strategy_id = "Plumbing Test"; strategy_version = "0.1"; symbol = "ETH/USDT"; timeframe = "1h"; environment = "PAPER" }
+    $bad = @($want.Keys | Where-Object { "$($row.$_)" -ne $want[$_] } | ForEach-Object { "$_ is '$($row.$_)', expected '$($want[$_])'" })
+    return ($bad -join "; ")
+}
+function Bot-Fingerprint($row) { if ($null -eq $row) { return "missing" }; return ($row | ConvertTo-Json -Compress -Depth 3) }
+function Ledger { param([string[]]$More) Native { & $Py (Join-Path $Repo "scripts\paper_ledger.py") --db (Join-Path $State "dewako_trading.db") @More } }
+
+
+# ------------------------------------------------------------------------------------------------------------- testbot
+# -Step report (default, read-only) | start | stop | baseline. Never restarts the engine, never resets the database or a balance, never
+# touches the Dewako ETH 1.0 bot (its row is compared before and after; any change stops with FAILED).
+if ($Action -eq "testbot") {
+    $s = Load-Secrets
+    if (-not (Api-Up)) { Die "the app is not answering on ${Api}: start it first (-Action status shows why)" }
+    $h = Login $s
+    $bots = Get-Rows (Invoke-RestMethod "$Api/bots" -Headers $h)
+    $eth0 = $bots | Where-Object { $_.bot_id -eq $BotId }
+    if (-not $eth0) { Die "bot $BotId not found: run -Action setup first" }
+    $tb = $bots | Where-Object { $_.bot_id -eq $TestBot }
+
+    if ($Step -eq "report") {
+        if ($tb) { Ok "test bot ${TestBot}: enabled=$($tb.enabled) $($tb.strategy_id) $($tb.strategy_version) $($tb.symbol) $($tb.timeframe) $($tb.environment)" }
+        else { Warn "test bot $TestBot does not exist (create it with -Action testbot -Step start)" }
+        $f = Get-ChildItem (Join-Path $Logs "engine-*.log") -ErrorAction SilentlyContinue | Where-Object Name -notlike "*.out.log" | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($f) { Write-Host "last test-bot decisions:"; Get-Content $f.FullName -Tail 5000 | Select-String "dewako\.bots: bot $TestBot " | Select-Object -Last 6 | ForEach-Object { Write-Host "  $_" } }
+        Ledger; exit $LASTEXITCODE
+    }
+    if ($Step -eq "stop") {
+        if (-not $tb) { Ok "test bot $TestBot does not exist; nothing to stop"; exit 0 }
+        Invoke-RestMethod "$Api/bots/$TestBot/disable" -Method Post -Headers $h | Out-Null
+        $tb = (Get-Rows (Invoke-RestMethod "$Api/bots" -Headers $h)) | Where-Object { $_.bot_id -eq $TestBot }
+        if ("$($tb.enabled)" -notin @("0", "False", "false")) { Die "the test bot is still enabled after disable: $($tb | ConvertTo-Json -Compress)" }
+        Ok "test bot $TestBot disabled (an open test position is still managed: its exit and stop keep running only if the bot is enabled; check the report)"
+        Ledger; exit $LASTEXITCODE
+    }
+    if ($Step -eq "baseline") {
+        $sha = (Native { git -C $Repo rev-parse HEAD } | Select-Object -Last 1).Trim()
+        if ($sha -notmatch "^[0-9a-f]{40}$") { Die "could not read the git commit of $Repo ($sha)" }
+        $extra = [ordered]@{ bots = $bots; limits = (Invoke-RestMethod "$Api/risk/limits" -Headers $h); health = (Invoke-RestMethod "$Api/health/detailed" -Headers $h)
+                             runs_log = @(Get-Content (Join-Path $Logs "runs.log") -Tail 5 -ErrorAction SilentlyContinue) }
+        $tmp = Join-Path $State "baseline-api.tmp.json"
+        $extra | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $tmp
+        $out = Join-Path $State ("qualification-baseline-{0}.json" -f (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ"))
+        Ledger -More @("--write-baseline", $out, "--sha", $sha, "--extra-json", $tmp); $rc = $LASTEXITCODE
+        Remove-Item $tmp -ErrorAction SilentlyContinue
+        if ($rc -eq 2) { Die "the baseline was not written" }
+        Ok "baseline recorded at commit $sha"; exit $rc
+    }
+
+    # ---- start: verify, override, create, enable, verify again
+    Say "1/5 safety checks"
+    $d0 = Invoke-RestMethod "$Api/health/detailed" -Headers $h
+    if ("$($d0.live_trading)" -eq "ENABLED") { Die "live trading is ENABLED; the test bot is paper-only and is not started next to live trading" }
+    Ok "live trading: $($d0.live_trading)"
+    $strat = (Get-Rows (Invoke-RestMethod "$Api/strategies" -Headers $h)) | Where-Object { $_.name -eq "Plumbing Test" -and $_.version -eq "0.1" }
+    if (-not $strat) { Die "this engine has no Plumbing Test 0.1: merge PR #44 and run -Action setup first" }
+    if ("$($strat.experimental)" -notin @("True", "true")) { Die "Plumbing Test 0.1 is not marked experimental; refusing" }
+    Ok "Plumbing Test 0.1 is experimental (never live, never selected)"
+
+    Say "2/5 the test bot's own loss streak and cooldown (set BEFORE it can trade, so its first loss does not pause it)"
+    $r0 = Invoke-RestMethod "$Api/risk/limits" -Headers $h
+    $want = Testbot-Limits $r0.limits
+    if ($null -eq $want) { Die "the engine's risk limits have no paper_bot_overrides: merge PR #44 and run -Action setup first" }
+    if (Testbot-OverrideOk $r0.limits) { Ok "override already set: $($TestOverride | ConvertTo-Json -Compress)" }
+    else {
+        $body = @{ limits = $want; reason = "paper test bot ${TestBot}: its own streak/cooldown (docs/PAPER_TEST_BOT.md)" } | ConvertTo-Json -Depth 8
+        try { Invoke-RestMethod "$Api/risk/limits" -Method Put -ContentType "application/json" -Headers $h -Body $body | Out-Null }
+        catch { Die "the limits change was refused: $($_.ErrorDetails.Message)" }
+    }
+    $r1 = Invoke-RestMethod "$Api/risk/limits" -Headers $h
+    if (-not (Testbot-OverrideOk $r1.limits)) { Die "the override is not in force after the change: $($r1.limits.paper_bot_overrides | ConvertTo-Json -Compress)" }
+    if ((Limits-WithoutOverrides $r1.limits) -ne (Limits-WithoutOverrides $r0.limits)) { Die "another risk limit changed; stop and check -Action status" }
+    Ok "override in force for $TestBot only; every other limit unchanged (version $($r1.version), source $($r1.source))"
+
+    Say "3/5 the test bot"
+    if (-not $tb) {
+        $botBody = @{ bot_id = $TestBot; strategy = "Plumbing Test"; version = "0.1"; symbol = "ETH/USDT"; timeframe = "1h"; exchange = "paper"; environment = "PAPER" } | ConvertTo-Json
+        try { Invoke-RestMethod "$Api/bots" -Method Post -ContentType "application/json" -Headers $h -Body $botBody | Out-Null; Ok "bot $TestBot created" }
+        catch { Die "bot creation failed: $($_.ErrorDetails.Message)" }
+    } else { Ok "bot $TestBot already exists (kept as it is)" }
+    $tb = (Get-Rows (Invoke-RestMethod "$Api/bots" -Headers $h)) | Where-Object { $_.bot_id -eq $TestBot }
+    $why = Testbot-RowProblem $tb
+    if ($why) { Die "the existing $TestBot is not the test bot's configuration ($why); nothing was enabled" }
+
+    Say "4/5 enable"
+    Invoke-RestMethod "$Api/bots/$TestBot/enable" -Method Post -Headers $h | Out-Null
+    $all = Get-Rows (Invoke-RestMethod "$Api/bots" -Headers $h)
+    $tb = $all | Where-Object { $_.bot_id -eq $TestBot }
+    if ("$($tb.enabled)" -notin @("1", "True", "true")) { Die "the test bot is not enabled after enable" }
+    Ok "bot ${TestBot}: enabled, $($tb.strategy_id) $($tb.strategy_version) $($tb.symbol) $($tb.timeframe) $($tb.environment)"
+
+    Say "5/5 Dewako ETH 1.0 untouched, and the ledger"
+    $eth1 = $all | Where-Object { $_.bot_id -eq $BotId }
+    if ((Bot-Fingerprint $eth1) -ne (Bot-Fingerprint $eth0)) {
+        Invoke-RestMethod "$Api/bots/$TestBot/disable" -Method Post -Headers $h | Out-Null
+        Die "the $BotId bot row changed during testbot start; the test bot was disabled again. Before: $(Bot-Fingerprint $eth0) After: $(Bot-Fingerprint $eth1)"
+    }
+    Ok "$BotId unchanged"
+    Ledger
+    Write-Host "Expect a round trip about every 2 hours (entry on even UTC hours, exit an hour later). Run for 3-4 days at most, then:"
+    Write-Host "  .\dewako_paper.ps1 -Action testbot -Step stop      (its fees count against the shared 10% drawdown limit)"
+    exit 0
+}
+
 # ------------------------------------------------------------------------------------------------------------- run
+# Decision matching (read-only): every logged bot decision against the backtest code on the same Binance candles.
+if ($Action -eq "verify") {
+    & $Py (Join-Path $Repo "scripts\verify_decisions.py") --logs $Logs --bot $BotId
+    exit $LASTEXITCODE
+}
 if ($Action -eq "run") {
     $s = Load-Secrets; Set-AppEnv $s
     New-Item -ItemType Directory -Force -Path $Logs | Out-Null
@@ -139,9 +308,11 @@ if ($Action -eq "watchdog") {
     New-Item -ItemType Directory -Force -Path $Logs | Out-Null
     $procs = Engine-Procs
     $state = "$((Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue).State)"
-    $d = Watchdog-Decision (Api-Up) $procs.Count $state
-    $line = "$(Get-Date -Format s) $d (engine processes: $($procs.Count), task: $state)"
+    $age = Current-Decision-Age
+    $d = Watchdog-Decision (Api-Up) $procs.Count $state $age
+    $line = "$(Get-Date -Format s) $d (engine processes: $($procs.Count), task: $state, last bot decision: $age min ago)"
     if ($d -eq "restart-stuck") { Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue; Start-Sleep 2 }
+    if ($d -eq "restart-stale") { $line = "ALERT $($line): no bot decision for over $StaleMinutes min, engine stopped"; Stop-Engine; Start-Sleep 3 }
     if ($d -like "restart*") { Start-ScheduledTask -TaskName $Task; $line += " -> task started" }
     Add-Content (Join-Path $Logs "watchdog.log") $line
     exit 0
@@ -181,6 +352,34 @@ if ($Action -eq "selftest") {
     Check "watchdog: no process, task ended" (Watchdog-Decision $false 0 "Ready") "restart"
     Check "watchdog: no process, task still running" (Watchdog-Decision $false 0 "Running") "restart-stuck"
     Check "watchdog: no process, task missing" (Watchdog-Decision $false 0 "") "restart"
+    Check "watchdog: answering, decided 30 min ago" (Watchdog-Decision $true 2 "Running" 30) "alive"
+    Check "watchdog: answering, no decision for 256 min (the 27 Nov freeze)" (Watchdog-Decision $true 2 "Running" 256) "restart-stale"
+    Check "watchdog: hung, no decision for 300 min" (Watchdog-Decision $false 2 "Running" 300) "restart-stale"
+    Check "watchdog: hung, decided 10 min ago" (Watchdog-Decision $false 2 "Running" 10) "wait"
+    Check "watchdog: decision age unknown" (Watchdog-Decision $true 2 "Running" -1) "alive"
+    Check "watchdog: no process, old decision" (Watchdog-Decision $false 0 "Ready" 999) "restart"
+    $now = [datetime]"2026-11-28 15:00:00"; $start = [datetime]"2026-11-25 00:23:03"
+    $sample = @("2026-11-27 20:00:18,259 INFO dewako.bots: bot dewako-eth-paper bar 2026-11-27T12:00:00+00:00: NO_SIGNAL (no setup)",
+                "2026-11-27 21:53:55,428 ERROR dewako.workers: worker audit_integrity failed (OperationalError), consecutive failures 1")
+    Check "decision age from the newest bot line" (Decision-Age $sample $start $now) 1139.7
+    Check "decision age of a fresh engine with no bot line yet" (Decision-Age @("2026-11-28 14:50:00,000 INFO dewako.app: up") ([datetime]"2026-11-28 14:50:00") $now) 10
+    Check "decision age with no log" (Decision-Age @() ([datetime]::MinValue) $now) -1
+    $lim0 = '{"max_consecutive_losses":4,"cooldown_minutes":30,"risk_per_trade_pct":0.5,"paper_bot_overrides":{}}' | ConvertFrom-Json
+    $lim1 = Testbot-Limits $lim0
+    Check "testbot: override set" (Testbot-OverrideOk $lim1) $true
+    Check "testbot: override absent before" (Testbot-OverrideOk $lim0) $false
+    Check "testbot: other limits kept" (Limits-WithoutOverrides $lim1) (Limits-WithoutOverrides $lim0)
+    Check "testbot: input not modified" ($lim0.paper_bot_overrides.PSObject.Properties.Name -join ",") ""
+    $limO = '{"max_consecutive_losses":4,"paper_bot_overrides":{"other":{"max_consecutive_losses":9,"cooldown_minutes":5}}}' | ConvertFrom-Json
+    Check "testbot: another bot's override kept" (Testbot-Limits $limO).paper_bot_overrides.other.max_consecutive_losses 9
+    Check "testbot: engine without overrides fails closed" ($null -eq (Testbot-Limits ('{"max_consecutive_losses":4}' | ConvertFrom-Json))) $true
+    $chg = '{"max_consecutive_losses":5,"cooldown_minutes":30,"risk_per_trade_pct":0.5,"paper_bot_overrides":{}}' | ConvertFrom-Json
+    Check "testbot: a changed limit is detected" ((Limits-WithoutOverrides $chg) -eq (Limits-WithoutOverrides $lim0)) $false
+    $row = '{"bot_id":"plumbing-test","strategy_id":"Plumbing Test","strategy_version":"0.1","symbol":"ETH/USDT","timeframe":"1h","environment":"PAPER","enabled":1}' | ConvertFrom-Json
+    Check "testbot: correct row" (Testbot-RowProblem $row) ""
+    $row.timeframe = "4h"
+    Check "testbot: wrong timeframe found" (Testbot-RowProblem $row) "timeframe is '4h', expected '1h'"
+    Check "testbot: missing bot" (Testbot-RowProblem $null) "the bot does not exist"
     if ($TestTasks) {
         $tn = "Dewako Selftest Watchdog"
         try {
@@ -201,9 +400,7 @@ if ($Action -eq "selftest") {
 # ------------------------------------------------------------------------------------------------------------- stop
 if ($Action -eq "stop") {
     Disable-ScheduledTask -TaskName $Watch -ErrorAction SilentlyContinue | Out-Null      # or it would start the app again within 5 minutes
-    Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
-    Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -like "*uvicorn dewako.api.main:app*" } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    Stop-Engine
     Ok "stopped; the watchdog is disabled (both tasks stay registered; -Action setup starts and re-enables them)"
     exit 0
 }
@@ -241,6 +438,9 @@ if ($Action -eq "status") {
     if ($dbc) {
         foreach ($m in @((Compare-Counts $pos.Count $dbc.positions 500), (Compare-Counts $ord.Count $dbc.orders 500))) { if ($m) { Warn $m } }
     } else { Warn "could not read the database counts (read-only query failed)" }
+    $age = Current-Decision-Age
+    if ($age -gt $StaleMinutes) { Warn "last bot decision $age min ago (over $StaleMinutes): the engine is not deciding; the watchdog will restart it" }
+    elseif ($age -ge 0) { Ok "last bot decision $age min ago" }
     $w = Join-Path $Logs "watchdog.log"
     if (Test-Path $w) { Write-Host "watchdog: $(Get-Content $w -Tail 1)" } else { Warn "watchdog has not written anything yet" }
     try { $d = Invoke-RestMethod "$Api/health/detailed" -Headers $h; $d | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $State "last-health.json"); Write-Host "full health report: $State\last-health.json" } catch { Warn "detailed health not readable: $_" }

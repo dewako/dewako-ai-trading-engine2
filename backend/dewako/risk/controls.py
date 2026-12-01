@@ -26,8 +26,8 @@ def control_status(*, equity_feed_ok: bool, news_feed: bool = False, live_accoun
         "max_open_positions": c(True, ""),
         "max_exposure": c(True, ""),
         "max_correlated_risk": c(True, ""),     # computed from open positions' stop distance; one correlation group unless configured
-        "max_consecutive_losses": c(True, ""),
-        "cooldown_after_loss": c(True, ""),
+        "max_consecutive_losses": c(True, "per bot (owner-set paper overrides in paper_bot_overrides)"),
+        "cooldown_after_loss": c(True, "per bot"),
         "min_confidence": c(True, ""),
         "max_daily_loss": c(equity_feed_ok, equity_why),
         "max_drawdown": c(equity_feed_ok, equity_why),

@@ -265,6 +265,7 @@ class _Run:
             if self.cfg.streak_reset == "daily" and j > 0 and b.t.date() != self.candles[j - 1].t.date():
                 with self.db.tx() as c:
                     c.execute("UPDATE risk_state SET consecutive_losses=0 WHERE scope=?", (SCOPE,))
+                    c.execute("UPDATE bot_risk_state SET consecutive_losses=0")        # the streak that decides is per bot
             warm = self.cfg.state_source == "market_state" and j < MIN_CANDLES   # the real state builder needs 60 closed candles
             if j > 0 and live and warm:
                 self.ticks["WARMUP"] = self.ticks.get("WARMUP", 0) + 1       # counted, not hidden; nothing can trade yet
