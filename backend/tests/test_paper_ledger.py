@@ -8,14 +8,16 @@ import pytest
 
 from dewako.core.types import Side
 from dewako.paper_trading.paper_exchange import PaperAdapter
-from hardening_helpers import backend, decision, engine_for, run, tmp_db
+import tempfile
+
+from dewako.persistence.db import Database
+from hardening_helpers import decision, engine_for, run
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 spec = importlib.util.spec_from_file_location("paper_ledger", os.path.join(ROOT, "scripts", "paper_ledger.py"))
 L = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(L)
 
-pytestmark = pytest.mark.skipif(backend() == "postgres", reason="the report reads the laptop's SQLite file")
 
 
 def trade(eng, ad, sid, side, price, qty=1.0, bot="plumbing-test"):
@@ -27,7 +29,8 @@ def trade(eng, ad, sid, side, price, qty=1.0, bot="plumbing-test"):
 
 
 def setup_engine():
-    db, path = tmp_db()
+    path = os.path.join(tempfile.mkdtemp(), "t.db")     # always SQLite, also in the PostgreSQL CI jobs: the report reads the laptop's SQLite file
+    db = Database(path)
     from dewako.risk.state import RiskStateStore
     RiskStateStore(db).init_scope("PAPER", 10_000.0)
     ad = PaperAdapter()
