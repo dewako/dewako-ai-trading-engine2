@@ -362,6 +362,10 @@ CREATE TABLE bot_risk_state (
   updated_at TEXT NOT NULL
 );
 """),
+    (13, "fees_in_positions", """
+ALTER TABLE positions ADD COLUMN entry_fees REAL NOT NULL DEFAULT 0;
+ALTER TABLE positions ADD COLUMN fees_included INTEGER NOT NULL DEFAULT 0;
+"""),
 ]
 
 # Statements that differ by dialect (triggers/functions contain semicolons and cannot be translated). They run inside the same

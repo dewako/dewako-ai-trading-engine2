@@ -122,6 +122,7 @@ class Order(BaseModel):
     price: Optional[float] = None
     status: OrderStatus
     timestamp: datetime = Field(default_factory=utcnow)
+    fee: Optional[float] = None       # total fee for `filled`, in the quote currency; None = the venue did not report it (booked as 0)
 
 
 class RiskDecision(BaseModel):

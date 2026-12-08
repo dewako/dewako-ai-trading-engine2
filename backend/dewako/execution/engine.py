@@ -501,7 +501,11 @@ class ExecutionEngine:
                                    exchange_order_id=res.exchange_order_id, filled=res.filled, avg_fill_price=res.price,
                                    exchange_response=res.model_dump(mode="json"), conn=c)
             if delta > 0 and res.price:
-                pnl_info = self._apply_fill(c, o, delta, res.price, res.exchange_order_id or "", res.filled, adapter)
+                fee = 0.0
+                if res.fee is not None:      # the venue reports the order's total fee; this fill's share is what is not booked yet
+                    booked = c.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE order_id=?", (order_id,)).fetchone()[0]
+                    fee = max(res.fee - booked, 0.0)
+                pnl_info = self._apply_fill(c, o, delta, res.price, res.exchange_order_id or "", res.filled, adapter, fee)
             if target in (S.FILLED,):
                 c.execute("UPDATE signals SET status='EXECUTED' WHERE signal_id=(SELECT i.signal_id FROM execution_intents i WHERE i.id=?)", (o["intent_id"],))
                 self.audit.record("ORDER_FILLED", "OK", cid, resource=f"order:{order_id}", metadata={"filled": res.filled}, conn=c)
@@ -517,8 +521,8 @@ class ExecutionEngine:
             out = "EXECUTED"
         return ExecResult(out, order_id, target.value)
 
-    def _apply_fill(self, c, o: dict, delta: float, price: float, ex_oid: str, total_filled: float, adapter: ExchangeAdapter):
-        """Trade row + position + paper cash, in the caller's transaction. Returns (realized_pnl or None, equity)."""
+    def _apply_fill(self, c, o: dict, delta: float, price: float, ex_oid: str, total_filled: float, adapter: ExchangeAdapter, fee: float = 0.0):
+        """Trade row (with its fee) + position + paper cash, in the caller's transaction. Returns (realized_pnl after fees or None, equity)."""
         pnl = None
         pid = None
         if o["side"] == "BUY":
@@ -528,7 +532,7 @@ class ExecutionEngine:
                 pid = self.positions.open_or_add(c, bot_id=o["bot_id"], exchange=o["exchange"], environment=o["environment"], symbol=o["symbol"],
                                                  side="BUY", quantity=delta, price=price, market_type=o["market_type"], order_id=o["id"],
                                                  correlation_id=o["correlation_id"], stop_loss=lv["stop_price"] if lv else None,
-                                                 take_profit=lv["take_profit_price"] if lv else None)
+                                                 take_profit=lv["take_profit_price"] if lv else None, fee=fee)
             except PositionError as e:
                 # A real fill that cannot be turned into a PROTECTED position (for example no stop was recorded for the signal). No unprotected
                 # position is invented; the fill is kept as a trade row and a CRITICAL incident plus reconciliation require a human decision.
@@ -539,14 +543,14 @@ class ExecutionEngine:
             try:
                 pid, pnl, _ = self.positions.reduce(c, bot_id=o["bot_id"], exchange=o["exchange"], environment=o["environment"], symbol=o["symbol"],
                                                     quantity=delta, price=price, exchange_confirmed=True, order_id=o["id"],
-                                                    correlation_id=o["correlation_id"])
+                                                    correlation_id=o["correlation_id"], fee=fee)
             except PositionError as e:
                 # The exchange reports a fill that the local books cannot apply. The fill is real, so it is recorded (trade row without a
                 # position); the divergence is surfaced after this transaction commits (incident + reconciliation), never raised.
                 pid, pnl = None, None
                 self._unapplied.append((o["id"], o["exchange"], o["environment"], f"{e}; fill {delta:g} @ {price:g}", o["correlation_id"]))
-        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,exchange_trade_id,correlation_id,created_at,position_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                  (o["id"], o["environment"], o["symbol"], o["side"], delta, price, f"{ex_oid}:{total_filled:.10f}", o["correlation_id"], now_iso(), pid))
+        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,exchange_trade_id,correlation_id,created_at,position_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                  (o["id"], o["environment"], o["symbol"], o["side"], delta, price, fee, f"{ex_oid}:{total_filled:.10f}", o["correlation_id"], now_iso(), pid))
         equity = None
         if o["environment"] == "PAPER" and hasattr(adapter, "cash"):
             c.execute("INSERT INTO paper_accounts(bot_id,cash,updated_at) VALUES (?,?,?) ON CONFLICT(bot_id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",

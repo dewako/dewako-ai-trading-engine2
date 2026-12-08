@@ -37,17 +37,20 @@ All from the repo's `scripts\windows` folder; `-Step report` is the default and 
 
 ## Pass criteria for the test bot (decided before it runs)
 1. At least 20 completed round trips.
-2. The accounting check is OK when nothing is open: paper cash = 10,000 + sum(realised P&L before fees) - sum(fees reconstructed from the
-   trade rows at 0.1% per side), to the cent.
+2. The accounting check is OK when nothing is open: paper cash = 10,000 + sum(net realised P&L of closed positions, as the engine books
+   it), to the cent, with no reconstructed fees for trades made after the upgrade.
 3. At least one engine restart while a test position is open, with the position and its stop recovered and the position later closed.
 4. Dewako ETH 1.0 unaffected: `-Action verify` shows only MATCH (or the known MISSED) for its candles; its loss streak is untouched by the
    test bot's losses.
 
-## Known defect found while building this (1 Dec 2026): fees are not in the engine's own P&L
-`positions.realized_pnl` is (exit - entry) x quantity before fees and `trades.fee` is always 0, while the paper wallet is charged 0.1% per
-side (backtests are not affected: they compute P&L after fees). Consequences: the engine's P&L overstates by every fee, and a trade that wins
-before fees but loses after them counts as a WIN for the loss streak (it resets the streak). The ledger report reconstructs fees so the
-accounting check is exact; fixing the engine's books is a separate Execution Engine change for the owner to decide.
+## Fees in the engine's books (found 1 Dec 2026, fixed by migration 13, PR #46)
+Before the fix, `positions.realized_pnl` was (exit - entry) x quantity before fees and `trades.fee` was always 0, while the paper wallet was
+charged 0.1% per side, so a trade that won before fees but lost after them reset the loss streak. Now:
+- every trade row carries the fee the venue reports for that fill (`Order.fee`, total for the order; the paper exchange reports it);
+- a position keeps its entry fees (`entry_fees`) and charges them, with each exit fill's fee, to realised P&L as it is reduced, so a closed
+  position's `realized_pnl` is after every fee (`fees_included = 1`), and the loss streak sees the net result;
+- positions and trades from before the fix keep the old arithmetic (`fees_included = 0`); the ledger report reconstructs their fees.
+- A venue that does not report fees (`Order.fee` None) is booked with fee 0. No live adapter exists; one must report fees before it is used.
 
 ## Not verified
 The ledger report is tested on fills made by the real Execution Engine and paper exchange in a test database; the PowerShell `testbot`

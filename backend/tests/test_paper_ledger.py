@@ -1,5 +1,6 @@
 """scripts/paper_ledger.py on a ledger written by the REAL Execution Engine and paper exchange (0.1% fee, 0.05% slippage):
-the reconstructed fees make cash reconcile to the cent; the engine's own P&L is before fees (the FEE GAP the report documents)."""
+since the fee fix (migration 13) the engine records every fee and books realised P&L after fees, so cash reconciles to the cent from the
+engine's own books; older rows (fee 0, P&L before fees) are still reconciled by reconstructing their fees."""
 import importlib.util
 import json
 import os
@@ -38,19 +39,70 @@ def setup_engine():
     return db, path, ad, eng
 
 
-def test_round_trips_reconcile_to_the_cent_and_the_engine_pnl_is_before_fees():
+def _rows(path, q, *a):
+    import sqlite3
+    c = sqlite3.connect(path)
+    c.row_factory = sqlite3.Row
+    return [dict(r) for r in c.execute(q, a)]
+
+
+def test_the_engine_records_fees_and_books_pnl_after_fees_to_the_cent():
     db, path, ad, eng = setup_engine()
     trade(eng, ad, "b1", Side.BUY, 100.0)
-    trade(eng, ad, "s1", Side.SELL, 101.0)          # wins before fees
+    trade(eng, ad, "s1", Side.SELL, 101.0)          # wins after fees too
     trade(eng, ad, "b2", Side.BUY, 100.0)
     trade(eng, ad, "s2", Side.SELL, 100.1)          # wins before fees, loses after them
+    fees = [t["fee"] for t in _rows(path, "SELECT fee FROM trades ORDER BY id")]
+    assert len(fees) == 4 and all(f > 0.099 for f in fees), fees            # 0.1% of ~100 on every fill
+    pos = _rows(path, "SELECT realized_pnl, entry_fees, fees_included FROM positions ORDER BY id")
+    assert [p["fees_included"] for p in pos] == [1, 1] and all(abs(p["entry_fees"]) < 1e-12 for p in pos)
+    assert pos[0]["realized_pnl"] > 0 > pos[1]["realized_pnl"]
+    assert abs(10_000 + sum(p["realized_pnl"] for p in pos) - ad.cash) < 1e-9, "engine books alone must explain paper cash"
     r = L.ledger(L.connect(path))
     b = r["bots"]["plumbing-test"]
-    assert b["round_trips"] == 2 and b["fills"] == 4 and b["open_positions"] == []
+    assert b["round_trips"] == 2 and b["fills"] == 4 and b["fees_reconstructed"] == 0
     assert r["accounting_check"]["result"] == "OK", r["accounting_check"]
-    assert abs(r["accounting_check"]["cash"] - ad.cash) < 1e-5            # the report rounds to 6 decimals
-    assert b["fees"] > 0.39 and b["realized_before_fees"] > b["net"]       # the gap: about 0.1% x 4 fills of ~100
-    assert abs((10_000 + b["net"]) - ad.cash) < 0.01
+    assert abs(b["fees"] - sum(fees)) < 1e-6 and abs(b["net"] - sum(p["realized_pnl"] for p in pos)) < 1e-6
+    assert "every fee is as the engine recorded it" in L.text(r)
+
+
+def test_a_trade_that_loses_only_its_fees_counts_as_a_loss_for_the_streak():
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    trade(eng, ad, "s1", Side.SELL, 100.1)          # +0.1 before fees, about -0.2 after
+    (st,) = _rows(path, "SELECT consecutive_losses FROM bot_risk_state WHERE bot_id='plumbing-test'")
+    assert st["consecutive_losses"] == 1
+    trade(eng, ad, "b2", Side.BUY, 100.0)
+    trade(eng, ad, "s2", Side.SELL, 102.0)          # a real win resets it
+    (st,) = _rows(path, "SELECT consecutive_losses FROM bot_risk_state WHERE bot_id='plumbing-test'")
+    assert st["consecutive_losses"] == 0
+
+
+def test_partial_exits_share_the_entry_fee_and_the_total_is_exact():
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0, qty=2.0)
+    trade(eng, ad, "s1", Side.SELL, 101.0, qty=0.5)
+    (p,) = _rows(path, "SELECT realized_pnl, entry_fees, status FROM positions")
+    assert p["status"] != "CLOSED" and 0 < p["entry_fees"] < 2 * 100.05 * 0.001     # three quarters of the entry fee still to charge
+    trade(eng, ad, "s2", Side.SELL, 99.0, qty=1.5)
+    (p,) = _rows(path, "SELECT realized_pnl, entry_fees, status FROM positions")
+    assert p["status"] == "CLOSED" and abs(p["entry_fees"]) < 1e-12
+    assert abs(10_000 + p["realized_pnl"] - ad.cash) < 1e-9
+
+
+def test_rows_from_before_the_fix_are_still_reconciled(tmp_path):
+    """A database that spans the upgrade: a closed position booked the old way (fees not in P&L, trade fee 0)."""
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    trade(eng, ad, "s1", Side.SELL, 101.0)
+    with db.tx() as c:                                # rewrite the books as the old engine wrote them
+        gross = (101.0 * 0.9995 - 100.0 * 1.0005) * 1.0
+        c.execute("UPDATE positions SET realized_pnl=?, fees_included=0", (gross,))
+        c.execute("UPDATE trades SET fee=0")
+    r = L.ledger(L.connect(path))
+    assert r["bots"]["plumbing-test"]["fees_reconstructed"] == 2
+    assert r["accounting_check"]["result"] == "OK", r["accounting_check"]
+    assert "reconstructed" in L.text(r)
 
 
 def test_open_position_defers_the_check_and_shows_the_stop():
