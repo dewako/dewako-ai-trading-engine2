@@ -18,19 +18,37 @@ never selected), and its results are never evidence about any strategy.
   else. Never applied to LIVE.
 - The scope-level streak columns in `risk_state` are still written but no longer decide anything.
 
-## Running it (after the PR is merged and `-Action setup` has updated the laptop)
-1. Create the bot (PAPER, ETH/USDT, 1h) through the API, as setup does for Dewako ETH 1.0:
-   `{"bot_id": "plumbing-test", "strategy": "Plumbing Test", "version": "0.1", "symbol": "ETH/USDT", "timeframe": "1h", "exchange": "paper", "environment": "PAPER"}`
-2. Owner sets its own limits (PUT /risk/limits with the current limits plus):
-   `"paper_bot_overrides": {"plumbing-test": {"max_consecutive_losses": 50, "cooldown_minutes": 0}}`
-3. Enable it. Expect about 12 round trips a day (entry on even UTC hours, exit an hour later).
-4. Stop after at least 20 round trips and one restart while it holds a position; then disable it.
+## Running it (after #42, #43 and #44 are merged and `-Action setup` has updated the laptop)
+All from the repo's `scripts\windows` folder; `-Step report` is the default and is read-only.
+1. `.\dewako_paper.ps1 -Action status`: the engine is healthy.
+2. `.\dewako_paper.ps1 -Action testbot -Step start`: refuses if live trading is ENABLED, if the engine has no Plumbing Test 0.1 or no
+   per-bot overrides, or if the strategy is not experimental. Sets the test bot's override FIRST (otherwise its first loss would pause it
+   30 minutes and it would skip the next entry), verifies that no other limit changed, creates the bot only if it does not exist, refuses an
+   existing `plumbing-test` with another configuration, enables it, and checks that the Dewako ETH 1.0 bot row is byte-for-byte unchanged
+   (if not, it disables the test bot again and stops with FAILED). It never restarts the engine or resets a balance.
+3. `.\dewako_paper.ps1 -Action testbot -Step baseline`: writes `paper-state\qualification-baseline-<UTC>.json` (git commit, UTC time, bots,
+   limits, health, runs.log tail, ledger and counts). Never overwrites. The 30-day count starts from this file's time.
+4. `.\dewako_paper.ps1 -Action testbot` (report) at any time: both bots, round trips, open positions with stops, P&L before fees, fees, net,
+   account daily P&L and drawdown against their limits, each bot's loss streak, and the accounting check.
+5. Once, while a test position is open: restart the engine, then check the report shows the same position and stop, and that it closes.
+6. After 3-4 days (40-50 round trips): `.\dewako_paper.ps1 -Action testbot -Step stop`. **Do not let it run 30 days**: each round trip costs
+   about 2-3 USDT in fees and slippage on its ~1,000 USDT position (the 10% position cap), about 25-35 USDT a day from the shared wallet; in
+   roughly 30-40 days that reaches the account-wide 10% drawdown limit, which would block Dewako ETH 1.0 too.
 
 ## Pass criteria for the test bot (decided before it runs)
 1. At least 20 completed round trips.
-2. Paper cash change equals the sum of realised P&L of all closed positions, fees included, to the cent.
-3. At least one engine restart while a test position is open, with the position recovered and later closed.
-4. Dewako ETH 1.0 decisions unaffected: `scripts/verify_decisions.py` still shows only MATCH (or known MISSED) for its candles.
+2. The accounting check is OK when nothing is open: paper cash = 10,000 + sum(realised P&L before fees) - sum(fees reconstructed from the
+   trade rows at 0.1% per side), to the cent.
+3. At least one engine restart while a test position is open, with the position and its stop recovered and the position later closed.
+4. Dewako ETH 1.0 unaffected: `-Action verify` shows only MATCH (or the known MISSED) for its candles; its loss streak is untouched by the
+   test bot's losses.
+
+## Known defect found while building this (1 Dec 2026): fees are not in the engine's own P&L
+`positions.realized_pnl` is (exit - entry) x quantity before fees and `trades.fee` is always 0, while the paper wallet is charged 0.1% per
+side (backtests are not affected: they compute P&L after fees). Consequences: the engine's P&L overstates by every fee, and a trade that wins
+before fees but loses after them counts as a WIN for the loss streak (it resets the streak). The ledger report reconstructs fees so the
+accounting check is exact; fixing the engine's books is a separate Execution Engine change for the owner to decide.
 
 ## Not verified
-Only unit tests on synthetic data so far; the first real run is on the laptop.
+The ledger report is tested on fills made by the real Execution Engine and paper exchange in a test database; the PowerShell `testbot`
+action only by the CI selftest (its pure helpers) on Windows. Its API calls run for the first time on the laptop.
