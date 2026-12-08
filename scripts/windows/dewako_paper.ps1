@@ -3,6 +3,7 @@
 #   First time / update:   powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action setup
 #   Check on it:           powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action status
 #   Stop it:               powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action stop
+#   Live vs backtest:      powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action verify   (read-only)
 #   (-Action run is what the scheduled task calls, -Action watchdog what the watchdog task calls every 5 minutes,
 #    -Action selftest what CI runs under Windows PowerShell 5.1 and PowerShell 7; you do not need to run them yourself.)
 #
@@ -17,7 +18,7 @@
 #   7. stops this PC from sleeping or hibernating on AC power
 #   8. verifies: the app is healthy, live Binance data gives the 1,210 candles the strategy needs, the bot is enabled
 param(
-    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest")] [string]$Action = "setup",
+    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest", "verify")] [string]$Action = "setup",
     [string]$Root = "C:\Users\Dewako\Documents\DEWAKO-AI",
     [string]$TestUrl = "",         # selftest only: a local HTTP server serving rows0.json / rows1.json / rows2.json (CI starts one)
     [switch]$TestTasks             # selftest only (CI): also register a throw-away watchdog task, read it back, and remove it
@@ -147,6 +148,11 @@ function Login($s) {
 }
 
 # ------------------------------------------------------------------------------------------------------------- run
+# Decision matching (read-only): every logged bot decision against the backtest code on the same Binance candles.
+if ($Action -eq "verify") {
+    & $Py (Join-Path $Repo "scripts\verify_decisions.py") --logs $Logs --bot $BotId
+    exit $LASTEXITCODE
+}
 if ($Action -eq "run") {
     $s = Load-Secrets; Set-AppEnv $s
     New-Item -ItemType Directory -Force -Path $Logs | Out-Null
