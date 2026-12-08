@@ -32,8 +32,10 @@ class PositionStore:
     def open_or_add(self, c: Any, *, bot_id: str, exchange: str, environment: str, symbol: str, side: str,
                     quantity: float, price: float, market_type: str = "SPOT", stop_loss: Optional[float] = None,
                     take_profit: Optional[float] = None, leverage: float = 1.0, order_id: Optional[int] = None,
-                    correlation_id: str = "") -> int:
-        """Called inside the order-fill transaction. Adds to the active position or opens one."""
+                    correlation_id: str = "", fee: float = 0.0) -> int:
+        """Called inside the order-fill transaction. Adds to the active position or opens one.
+        `fee` is this fill's fee in the quote currency: kept as the position's entry_fees and charged against realised P&L as the position
+        is reduced, so a closed position's realized_pnl is after every fee (fees_included=1; positions opened before migration 13 are 0)."""
         if market_type != "SPOT":
             raise PositionError(f"{market_type} positions are NOT_IMPLEMENTED")
         ts = now_iso()
@@ -45,9 +47,9 @@ class PositionStore:
                 # exists; this is the second, independent line of defence at the point the position row is written.
                 raise PositionError("a long position needs a stop_loss below the entry price; refusing to create an unprotected position")
             pid = c.execute("INSERT INTO positions(bot_id,exchange,environment,market_type,symbol,side,quantity,entry_price,average_price,"
-                             "leverage,stop_loss,take_profit,status,opened_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             "leverage,stop_loss,take_profit,status,opened_at,updated_at,entry_fees,fees_included) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
                              (bot_id, exchange, environment, market_type, symbol, side, quantity, price, price, leverage, stop_loss,
-                              take_profit, "OPEN", ts, ts)).lastrowid
+                              take_profit, "OPEN", ts, ts, fee)).lastrowid
             self._event(c, pid, "POSITION_OPENED", None, "OPEN", quantity, price, order_id, correlation_id)
             return pid
         if row["side"] != side:
@@ -60,13 +62,16 @@ class PositionStore:
         if row["take_profit"] is None and take_profit is not None:
             c.execute("UPDATE positions SET take_profit=? WHERE id=?", (take_profit, row["id"]))
         avg = (row["quantity"] * (row["average_price"] or price) + quantity * price) / q
-        c.execute("UPDATE positions SET quantity=?, average_price=?, updated_at=? WHERE id=?", (q, avg, ts, row["id"]))
+        c.execute("UPDATE positions SET quantity=?, average_price=?, entry_fees=entry_fees+?, updated_at=? WHERE id=?", (q, avg, fee, ts, row["id"]))
         self._event(c, row["id"], "POSITION_INCREASED", row["status"], row["status"], quantity, price, order_id, correlation_id)
         return row["id"]
 
     def reduce(self, c: Any, *, bot_id: str, exchange: str, environment: str, symbol: str, quantity: float,
-               price: float, exchange_confirmed: bool, order_id: Optional[int] = None, correlation_id: str = "") -> tuple[Optional[int], float, bool]:
+               price: float, exchange_confirmed: bool, order_id: Optional[int] = None, correlation_id: str = "",
+               fee: float = 0.0) -> tuple[Optional[int], float, bool]:
         """Apply a confirmed closing fill. Returns (position_id, realized_pnl, closed).
+        realized_pnl is after fees for a position with fees_included: this fill's `fee` plus the share of the entry fees for the quantity
+        closed. A position opened before migration 13 keeps the old (before fees) arithmetic, so its books stay consistent.
         `exchange_confirmed` must be True for LIVE (the order is FILLED on the exchange); otherwise nothing is closed."""
         row = c.execute("SELECT * FROM positions WHERE bot_id=? AND exchange=? AND environment=? AND symbol=? AND status<>'CLOSED'",
                         (bot_id, exchange, environment, symbol)).fetchone()
@@ -78,16 +83,20 @@ class PositionStore:
             raise PositionError("closing quantity exceeds the position (short/flip not implemented for spot)")
         pnl = (price - row["average_price"]) * quantity * (1 if row["side"] == "BUY" else -1)
         left = row["quantity"] - quantity
+        share = 0.0
+        if row["fees_included"]:
+            share = row["entry_fees"] if left <= 1e-12 else row["entry_fees"] * quantity / row["quantity"]
+            pnl -= fee + share
         ts = now_iso()
         if left <= 1e-12:
-            c.execute("UPDATE positions SET quantity=0, status='CLOSED', realized_pnl=realized_pnl+?, closed_at=?, updated_at=? WHERE id=?",
-                      (pnl, ts, ts, row["id"]))
+            c.execute("UPDATE positions SET quantity=0, status='CLOSED', realized_pnl=realized_pnl+?, entry_fees=entry_fees-?, closed_at=?, "
+                      "updated_at=? WHERE id=?", (pnl, share, ts, ts, row["id"]))
             self._event(c, row["id"], "POSITION_CLOSED", row["status"], "CLOSED", quantity, price, order_id, correlation_id)
             return row["id"], pnl, True
         from dewako.execution.exit_tracking import has_active_exit
         new_status = "REDUCING" if has_active_exit(c, row["id"], partial_only=True) else "OPEN"     # still being sold, or not
-        c.execute("UPDATE positions SET quantity=?, status=?, realized_pnl=realized_pnl+?, updated_at=? WHERE id=?",
-                  (left, new_status, pnl, ts, row["id"]))
+        c.execute("UPDATE positions SET quantity=?, status=?, realized_pnl=realized_pnl+?, entry_fees=entry_fees-?, updated_at=? WHERE id=?",
+                  (left, new_status, pnl, share, ts, row["id"]))
         self._event(c, row["id"], "POSITION_REDUCED", row["status"], new_status, quantity, price, order_id, correlation_id)
         return row["id"], pnl, False
 

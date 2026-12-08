@@ -72,7 +72,7 @@ class PaperAdapter(ExchangeAdapter):
             self.holdings[req.symbol] = self.holdings.get(req.symbol, 0) - req.quantity
         o = Order(exchange_order_id=f"P{next(self._ids)}", client_order_id=req.client_order_id, symbol=req.symbol,
                   side=req.side, type=req.type, quantity=req.quantity, filled=req.quantity, price=px,
-                  status=OrderStatus.FILLED)
+                  status=OrderStatus.FILLED, fee=fee)
         self.orders[req.client_order_id] = o
         return o
 
