@@ -354,6 +354,14 @@ CREATE TABLE backtest_runs (
 );
 CREATE INDEX backtest_runs_strategy ON backtest_runs(strategy_name, strategy_version, id);
 """),
+    (12, "per_bot_loss_streak", """
+CREATE TABLE bot_risk_state (
+  bot_id TEXT PRIMARY KEY,
+  consecutive_losses INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_losses >= 0),
+  last_loss_at TEXT,
+  updated_at TEXT NOT NULL
+);
+"""),
 ]
 
 # Statements that differ by dialect (triggers/functions contain semicolons and cannot be translated). They run inside the same

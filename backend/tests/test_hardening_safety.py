@@ -213,8 +213,8 @@ def test_risk_state_survives_restart_and_rolls_day():
     rs = RiskStateStore(db)
     rs.init_scope("g", 1000.0)
     t0 = datetime.now(timezone.utc)
-    rs.record_trade_result("g", -50.0, 950.0, t0)
-    rs.record_trade_result("g", -30.0, 920.0, t0)
+    rs.record_trade_result("g", -50.0, 950.0, t0, bot_id="b")
+    rs.record_trade_result("g", -30.0, 920.0, t0, bot_id="b")
     rs2 = RiskStateStore(Database(path)); rs2.init_scope("g", 99999.0)   # re-init must not reset
     ctx = rs2.context("g", "b", "PAPER", t0)
     assert ctx.consecutive_losses == 2 and round(ctx.daily_pnl_pct, 1) == -8.0 and round(ctx.drawdown_pct, 1) == 8.0
