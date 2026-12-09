@@ -12,7 +12,7 @@ Live trading: LOCKED. Testnet: not enabled. Phase 6: not started. Nothing here i
 - **Phase 5 (Paper trading):** Stage 3 research foundation passed. Operational paper qualification (below) has **not started**.
 
 ## What paper qualification requires (owner-approved, 1 Dec 2026)
-The 30 days start when `-Action testbot -Step baseline` has written `paper-state\qualification-baseline-<UTC>.json` after `-Action setup`,
+The 30 days start only after a successful read-only `-Action preflight` (owner-approved 9 Dec 2026; the baseline step runs it again and refuses on any FAIL) and when `-Action testbot -Step baseline` has written `paper-state\qualification-baseline-<UTC>.json` after `-Action setup`,
 `-Action status` and `-Action testbot -Step start` were verified; a restart inside the 30 days is an event recorded in the period, not a
 reason to reset the clock. Pass needs: no unexplained stop and no gap over 255 minutes without a bot decision; every Dewako ETH 1.0 candle
 evaluated and matching the backtest (`-Action verify`: only MATCH, NEAR or explained MISSED/NOT_EVALUATED); the test bot's criteria in

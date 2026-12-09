@@ -26,12 +26,17 @@ All from the repo's `scripts\windows` folder; `-Step report` is the default and 
    30 minutes and it would skip the next entry), verifies that no other limit changed, creates the bot only if it does not exist, refuses an
    existing `plumbing-test` with another configuration, enables it, and checks that the Dewako ETH 1.0 bot row is byte-for-byte unchanged
    (if not, it disables the test bot again and stops with FAILED). It never restarts the engine or resets a balance.
-3. `.\dewako_paper.ps1 -Action testbot -Step baseline`: writes `paper-state\qualification-baseline-<UTC>.json` (git commit, UTC time, bots,
+3. `.\dewako_paper.ps1 -Action preflight` (read-only, owner-approved 9 Dec 2026): AC power, sleep and hibernate on AC power, Windows Update
+   pause and active hours, pending restart, engine process and worker health, recent bot decision, database (read-only integrity check),
+   Binance reachability and disk space, each PASS, WARNING or FAIL with the exact fix to apply yourself. It changes no setting. Exit code 1
+   when a critical check fails. Its report is written to `paper-state\logs\preflight-<UTC>.json`. Passing it does not guarantee
+   uninterrupted operation.
+4. `.\dewako_paper.ps1 -Action testbot -Step baseline`: runs the preflight first and writes nothing if any check FAILs; writes `paper-state\qualification-baseline-<UTC>.json` (git commit, UTC time, bots,
    limits, health, runs.log tail, ledger and counts). Never overwrites. The 30-day count starts from this file's time.
-4. `.\dewako_paper.ps1 -Action testbot` (report) at any time: both bots, round trips, open positions with stops, P&L before fees, fees, net,
+5. `.\dewako_paper.ps1 -Action testbot` (report) at any time: both bots, round trips, open positions with stops, P&L before fees, fees, net,
    account daily P&L and drawdown against their limits, each bot's loss streak, and the accounting check.
-5. Once, while a test position is open: restart the engine, then check the report shows the same position and stop, and that it closes.
-6. After 3-4 days (40-50 round trips): `.\dewako_paper.ps1 -Action testbot -Step stop`. **Do not let it run 30 days**: each round trip costs
+6. Once, while a test position is open: restart the engine, then check the report shows the same position and stop, and that it closes.
+7. After 3-4 days (40-50 round trips): `.\dewako_paper.ps1 -Action testbot -Step stop`. **Do not let it run 30 days**: each round trip costs
    about 2-3 USDT in fees and slippage on its ~1,000 USDT position (the 10% position cap), about 25-35 USDT a day from the shared wallet; in
    roughly 30-40 days that reaches the account-wide 10% drawdown limit, which would block Dewako ETH 1.0 too.
 

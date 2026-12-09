@@ -5,6 +5,7 @@
 #   Stop it:               powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action stop
 #   Live vs backtest:      powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action verify   (read-only)
 #   Paper test bot:        ... -Action testbot [-Step report|start|stop|baseline]   (report is read-only; see docs/PAPER_TEST_BOT.md)
+#   Before the baseline:   ... -Action preflight   (read-only checks; the baseline step runs it too and refuses on a FAIL)
 #   (-Action run is what the scheduled task calls, -Action watchdog what the watchdog task calls every 5 minutes,
 #    -Action selftest what CI runs under Windows PowerShell 5.1 and PowerShell 7; you do not need to run them yourself.)
 #
@@ -19,7 +20,7 @@
 #   7. stops this PC from sleeping or hibernating on AC power
 #   8. verifies: the app is healthy, live Binance data gives the 1,210 candles the strategy needs, the bot is enabled
 param(
-    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest", "verify", "testbot")] [string]$Action = "setup",
+    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest", "verify", "testbot", "preflight")] [string]$Action = "setup",
     [ValidateSet("report", "start", "stop", "baseline")] [string]$Step = "report",   # testbot only
     [string]$Root = "C:\Users\Dewako\Documents\DEWAKO-AI",
     [string]$TestUrl = "",         # selftest only: a local HTTP server serving rows0.json / rows1.json / rows2.json (CI starts one)
@@ -152,6 +153,125 @@ function Login($s) {
 }
 
 
+# ------------------------------------------------------------------------------------------------------------- preflight helpers
+# Owner-approved 9 Dec 2026: READ-ONLY. Nothing here changes a Windows setting, the registry, the engine or its database; it only reads,
+# and writes its own report under paper-state\logs. FAIL = a critical prerequisite (non-zero exit, no baseline); WARNING = not critical.
+# Passing it does not guarantee uninterrupted operation.
+function Pf([string]$name, [string]$status, [string]$detail, [string]$fix = "") {
+    [pscustomobject][ordered]@{ check = $name; status = $status; detail = $detail; remediation = $fix }
+}
+# Seconds of a powercfg /q setting on AC power: the second-to-last hex value of its output ("Current AC Power Setting Index", then DC).
+# Language-independent. -1 when it cannot be read.
+function Powercfg-AcSeconds([string[]]$lines) {
+    $hex = @($lines | ForEach-Object { [regex]::Matches($_, "0x[0-9a-fA-F]{8}") } | ForEach-Object { $_.Value })
+    if ($hex.Count -lt 2) { return -1 }
+    return [Convert]::ToInt64($hex[$hex.Count - 2], 16)
+}
+function Timeout-Verdict([string]$name, [long]$seconds, [string]$fix) {
+    if ($seconds -lt 0) { return Pf $name "WARNING" "could not be read from powercfg" $fix }
+    if ($seconds -eq 0) { return Pf $name "PASS" "never, on AC power" }
+    return Pf $name "FAIL" "after $([math]::Round($seconds / 60)) minutes on AC power" $fix
+}
+# Win32_Battery.BatteryStatus: 1 discharging, 2 on AC, 3 full, 4 low, 5 critical, 6-9 charging, 10 undefined, 11 partially charged.
+function Battery-Verdict($codes) {
+    $c = @($codes | Where-Object { $null -ne $_ })
+    if ($c.Count -eq 0) { return Pf "AC power" "PASS" "no battery found (a desktop runs on mains power)" }
+    if (@($c | Where-Object { $_ -in 1, 4, 5 }).Count) { return Pf "AC power" "FAIL" "running on battery (status $($c -join ','))" "Plug the laptop into mains power and keep it plugged in for the 30 days." }
+    if (@($c | Where-Object { $_ -in 2, 3, 6, 7, 8, 9 }).Count -eq $c.Count) { return Pf "AC power" "PASS" "on AC power (status $($c -join ','))" }
+    return Pf "AC power" "WARNING" "battery status $($c -join ',') does not say whether AC power is connected" "Check that the charger is connected."
+}
+# Windows Update pause: PASS when paused for at least $days more days, WARNING otherwise (never critical: Windows caps a pause at 5 weeks).
+function Pause-Verdict([string]$expiry, [datetime]$nowUtc, [int]$days = 30) {
+    $fix = "Settings > Windows Update > Pause updates: choose the longest pause (up to 5 weeks), and set Active hours to the hours you use the PC. A pause cannot be guaranteed to hold for 30 days."
+    if (-not $expiry) { return Pf "Windows Update paused" "WARNING" "updates are not paused" $fix }
+    try { $t = [datetime]::Parse($expiry, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) }
+    catch { return Pf "Windows Update paused" "WARNING" "pause end '$expiry' could not be read" $fix }
+    $left = ($t - $nowUtc).TotalDays
+    if ($left -lt 0) { return Pf "Windows Update paused" "WARNING" "the pause ended $($t.ToString('yyyy-MM-dd HH:mm')) UTC" $fix }
+    if ($left -lt $days) { return Pf "Windows Update paused" "WARNING" "paused until $($t.ToString('yyyy-MM-dd HH:mm')) UTC, $([math]::Floor($left)) days: shorter than $days" $fix }
+    return Pf "Windows Update paused" "PASS" "paused until $($t.ToString('yyyy-MM-dd HH:mm')) UTC"
+}
+function Disk-Verdict([double]$freeGB) {
+    $fix = "Free disk space on the drive that holds paper-state (empty the Recycle Bin, remove large downloads)."
+    if ($freeGB -lt 1) { return Pf "disk space" "FAIL" ("{0:N1} GB free (needs at least 1 GB)" -f $freeGB) $fix }
+    if ($freeGB -lt 5) { return Pf "disk space" "WARNING" ("{0:N1} GB free (below 5 GB)" -f $freeGB) $fix }
+    return Pf "disk space" "PASS" ("{0:N1} GB free" -f $freeGB)
+}
+function Decision-Verdict([double]$age) {
+    $fix = "The engine is not deciding: run -Action status, then restart it (Stop-ScheduledTask/Start-ScheduledTask -TaskName 'Dewako Paper')."
+    if ($age -lt 0) { return Pf "bot deciding" "FAIL" "no engine log or no bot decision found" $fix }
+    if ($age -gt $StaleMinutes) { return Pf "bot deciding" "FAIL" "last bot decision $age min ago (over $StaleMinutes)" $fix }
+    return Pf "bot deciding" "PASS" "last bot decision $age min ago"
+}
+function Preflight-ExitCode($results) { if (@($results | Where-Object { $_.status -eq "FAIL" }).Count) { return 1 } else { return 0 } }
+
+# The probes. Each reads only; any error becomes a WARNING or FAIL result, never an exception.
+function Run-Preflight {
+    $r = New-Object System.Collections.Generic.List[object]
+    $nowUtc = (Get-Date).ToUniversalTime()
+    try { $r.Add((Battery-Verdict (@(Get-CimInstance Win32_Battery -ErrorAction Stop) | ForEach-Object { [int]$_.BatteryStatus }))) }
+    catch { $r.Add((Pf "AC power" "WARNING" "battery status unreadable: $($_.Exception.Message)" "Check that the charger is connected.")) }
+    $r.Add((Timeout-Verdict "sleep on AC power" (Powercfg-AcSeconds @(powercfg /q SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>$null)) "Run yourself: powercfg /change standby-timeout-ac 0"))
+    $r.Add((Timeout-Verdict "hibernate on AC power" (Powercfg-AcSeconds @(powercfg /q SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 2>$null)) "Run yourself: powercfg /change hibernate-timeout-ac 0"))
+    $ux = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings" -ErrorAction SilentlyContinue
+    $r.Add((Pause-Verdict ("" + $ux.PauseUpdatesExpiryTime) $nowUtc))
+    if ($null -ne $ux -and $null -ne $ux.ActiveHoursStart) { $r.Add((Pf "Windows Update active hours" "PASS" "no automatic restart between $($ux.ActiveHoursStart):00 and $($ux.ActiveHoursEnd):00 (outside them Windows may restart)")) }
+    else { $r.Add((Pf "Windows Update active hours" "WARNING" "active hours not readable" "Settings > Windows Update > Advanced options > Active hours.")) }
+    $rebootFix = "Restart Windows now, before the baseline, then run -Action preflight again."
+    $wu = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
+    $cbs = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
+    if ($wu -or $cbs) { $r.Add((Pf "pending restart" "FAIL" ("restart required by " + (@(@("Windows Update") * [int]$wu + @("component servicing") * [int]$cbs) -join " and ") + "; Windows may restart on its own (a scheduled restart time is not readable)") $rebootFix)) }
+    else { $r.Add((Pf "pending restart" "PASS" "no restart required by Windows Update or component servicing (a scheduled restart is not detectable beyond this)")) }
+    $pfro = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+    if ($pfro) { $r.Add((Pf "pending file operations" "WARNING" "files are waiting to be replaced at the next restart (often harmless)" $rebootFix)) }
+    $procs = @(Engine-Procs)
+    if ($procs.Count -eq 0) { $r.Add((Pf "engine process" "FAIL" "no engine process" "Start the 'Dewako Paper' task in Task Scheduler, then run -Action status.")) }
+    else { $r.Add((Pf "engine process" "PASS" "$($procs.Count) process(es) (the venv launcher and the engine)")) }
+    try { $h = Invoke-WebRequest "$Api/health" -UseBasicParsing -TimeoutSec 5; $r.Add((Pf "engine and workers healthy" "PASS" "/health: $($h.Content)")) }
+    catch {
+        $code = $_.Exception.Response.StatusCode.value__
+        $r.Add((Pf "engine and workers healthy" "FAIL" ("/health: " + $(if ($code) { "HTTP $code (degraded)" } else { "no answer" })) "Run -Action status to see which worker is unhealthy; restart the engine if it does not recover."))
+    }
+    $r.Add((Decision-Verdict (Current-Decision-Age)))
+    $db = Join-Path $State "dewako_trading.db"
+    if (-not (Test-Path $db)) { $r.Add((Pf "database" "FAIL" "not found: $db" "Run -Action setup.")) }
+    else {
+        $out = ("" + (Native { & $Py -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'?mode=ro',uri=True,timeout=10); print(c.execute('PRAGMA quick_check').fetchone()[0], c.execute('SELECT MAX(version) FROM schema_version').fetchone()[0])" $db 2>&1 | Select-Object -Last 1))).Trim()
+        if ($out -match "^ok (\d+)$") { $r.Add((Pf "database" "PASS" "readable, integrity ok, schema version $($Matches[1])")) }
+        else { $r.Add((Pf "database" "FAIL" "read-only check failed: $out" "Do not start the baseline; send this output.")) }
+    }
+    try { Invoke-WebRequest "https://api.binance.com/api/v3/ping" -UseBasicParsing -TimeoutSec 10 | Out-Null; $r.Add((Pf "network (Binance market data)" "PASS" "api.binance.com answers")) }
+    catch { $r.Add((Pf "network (Binance market data)" "FAIL" "api.binance.com not reachable: $($_.Exception.Message)" "Check the internet connection; the bot needs Binance market data.")) }
+    try { $drive = (Get-Item $State).PSDrive; $r.Add((Disk-Verdict ($drive.Free / 1GB))) }
+    catch { $r.Add((Pf "disk space" "WARNING" "free space unreadable" "")) }
+
+    $exit = Preflight-ExitCode $r
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $sha = ("" + (Native { git -C $Repo rev-parse HEAD } | Select-Object -Last 1)).Trim()
+    $report = [ordered]@{
+        recorded_at_utc = $nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ"); local_time = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss zzz")
+        verdict = $(if ($exit) { "FAIL" } else { "PASS" }); exit_code = $exit
+        note = "Read-only checks at one moment. Passing does not guarantee uninterrupted operation."
+        system = [ordered]@{ computer = $env:COMPUTERNAME; os = "$($os.Caption) $($os.Version)"; last_boot = "$($os.LastBootUpTime)"
+                             powershell = "$($PSVersionTable.PSVersion) $($PSVersionTable.PSEdition)"; engine_commit = $sha }
+        results = $r
+    }
+    $path = Join-Path $Logs ("preflight-{0}.json" -f $nowUtc.ToString("yyyyMMddTHHmmssZ"))
+    New-Item -ItemType Directory -Force -Path $Logs | Out-Null
+    $report | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 $path
+    return [pscustomobject]@{ results = $r; exit = $exit; path = $path }
+}
+function Show-Preflight($pf) {
+    foreach ($x in $pf.results) {
+        $c = @{ PASS = "Green"; WARNING = "Yellow"; FAIL = "Red" }[$x.status]
+        Write-Host ("{0,-8} {1}: {2}" -f $x.status, $x.check, $x.detail) -ForegroundColor $c
+        if ($x.status -ne "PASS" -and $x.remediation) { Write-Host "         fix: $($x.remediation)" }
+    }
+    Write-Host "report: $($pf.path)"
+    Write-Host "These are read-only checks at one moment: passing them does not guarantee uninterrupted operation."
+}
+
+
 # ------------------------------------------------------------------------------------------------------------- testbot helpers
 # Pure functions (no API, no files): the selftest runs them in CI.
 # The limits with the test bot's own streak/cooldown override set; every other field is kept exactly. $null if the engine does not know
@@ -213,10 +333,15 @@ if ($Action -eq "testbot") {
         Ledger; exit $LASTEXITCODE
     }
     if ($Step -eq "baseline") {
+        Say "preflight (read-only) before the baseline"
+        $pf = Run-Preflight
+        Show-Preflight $pf
+        if ($pf.exit) { Die "preflight failed: the qualification baseline was NOT written, and the 30-day count has NOT started. Fix the FAIL checks and run this again." }
         $sha = (Native { git -C $Repo rev-parse HEAD } | Select-Object -Last 1).Trim()
         if ($sha -notmatch "^[0-9a-f]{40}$") { Die "could not read the git commit of $Repo ($sha)" }
         $extra = [ordered]@{ bots = $bots; limits = (Invoke-RestMethod "$Api/risk/limits" -Headers $h); health = (Invoke-RestMethod "$Api/health/detailed" -Headers $h)
-                             runs_log = @(Get-Content (Join-Path $Logs "runs.log") -Tail 5 -ErrorAction SilentlyContinue) }
+                             runs_log = @(Get-Content (Join-Path $Logs "runs.log") -Tail 5 -ErrorAction SilentlyContinue)
+                             preflight = [ordered]@{ report = $pf.path; results = $pf.results } }
         $tmp = Join-Path $State "baseline-api.tmp.json"
         $extra | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $tmp
         $out = Join-Path $State ("qualification-baseline-{0}.json" -f (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ"))
@@ -283,6 +408,14 @@ if ($Action -eq "testbot") {
 
 # ------------------------------------------------------------------------------------------------------------- run
 # Decision matching (read-only): every logged bot decision against the backtest code on the same Binance candles.
+# Read-only system and engine checks before the 30-day baseline (owner-approved 9 Dec 2026). Non-zero exit when a critical check fails.
+if ($Action -eq "preflight") {
+    $pf = Run-Preflight
+    Show-Preflight $pf
+    if ($pf.exit) { Write-Host "preflight: FAILED (critical checks above); fix them, then run it again" -ForegroundColor Red }
+    else { Write-Host "preflight: passed (warnings, if any, are listed above)" -ForegroundColor Green }
+    exit $pf.exit
+}
 if ($Action -eq "verify") {
     & $Py (Join-Path $Repo "scripts\verify_decisions.py") --logs $Logs --bot $BotId
     exit $LASTEXITCODE
@@ -380,6 +513,39 @@ if ($Action -eq "selftest") {
     $row.timeframe = "4h"
     Check "testbot: wrong timeframe found" (Testbot-RowProblem $row) "timeframe is '4h', expected '1h'"
     Check "testbot: missing bot" (Testbot-RowProblem $null) "the bot does not exist"
+    $pc = @("Power Setting GUID: 29f6c1db (Sleep after)", "  Minimum Possible Setting: 0x00000000", "  Maximum Possible Setting: 0xffffffff",
+            "  Possible Settings increment: 0x00000001", "Current AC Power Setting Index: 0x00000708", "Current DC Power Setting Index: 0x00000384")
+    Check "preflight: powercfg AC value read" (Powercfg-AcSeconds $pc) 1800
+    $pc[4] = "Aktueller Index der Wechselstromeinstellung: 0x00000000"
+    Check "preflight: powercfg AC never, any language" (Powercfg-AcSeconds $pc) 0
+    Check "preflight: powercfg unreadable" (Powercfg-AcSeconds @("nothing")) -1
+    Check "preflight: sleep 30 min is FAIL" (Timeout-Verdict "sleep" 1800 "x").status "FAIL"
+    Check "preflight: sleep never is PASS" (Timeout-Verdict "sleep" 0 "x").status "PASS"
+    Check "preflight: sleep unreadable is WARNING" (Timeout-Verdict "sleep" -1 "x").status "WARNING"
+    Check "preflight: on battery is FAIL" (Battery-Verdict @(1)).status "FAIL"
+    Check "preflight: charging is PASS" (Battery-Verdict @(6)).status "PASS"
+    Check "preflight: no battery is PASS" (Battery-Verdict @()).status "PASS"
+    Check "preflight: two batteries, one discharging is FAIL" (Battery-Verdict @(2, 1)).status "FAIL"
+    Check "preflight: unclear battery is WARNING" (Battery-Verdict @(11)).status "WARNING"
+    $n = [datetime]"2026-12-09T14:00:00"
+    Check "preflight: no update pause is WARNING" (Pause-Verdict "" $n).status "WARNING"
+    Check "preflight: pause of 20 days is WARNING" (Pause-Verdict "2026-12-29T14:00:00Z" $n).status "WARNING"
+    Check "preflight: pause of 34 days is PASS" (Pause-Verdict "2027-01-12T14:00:00Z" $n).status "PASS"
+    Check "preflight: ended pause is WARNING" (Pause-Verdict "2026-12-01T00:00:00Z" $n).status "WARNING"
+    Check "preflight: 0.5 GB disk is FAIL" (Disk-Verdict 0.5).status "FAIL"
+    Check "preflight: 3 GB disk is WARNING" (Disk-Verdict 3).status "WARNING"
+    Check "preflight: 50 GB disk is PASS" (Disk-Verdict 50).status "PASS"
+    Check "preflight: stale decision is FAIL" (Decision-Verdict 300).status "FAIL"
+    Check "preflight: no decision is FAIL" (Decision-Verdict -1).status "FAIL"
+    Check "preflight: recent decision is PASS" (Decision-Verdict 30).status "PASS"
+    Check "preflight: warnings alone exit 0" (Preflight-ExitCode @((Pf "a" "PASS" ""), (Pf "b" "WARNING" ""))) 0
+    Check "preflight: one FAIL exits 1" (Preflight-ExitCode @((Pf "a" "PASS" ""), (Pf "b" "FAIL" ""))) 1
+    $src = Get-Content $PSCommandPath -Raw
+    $body = $src.Substring($src.IndexOf("function Run-Preflight"), $src.IndexOf("function Show-Preflight") - $src.IndexOf("function Run-Preflight"))
+    Check "preflight is read-only: no setting changed" ([regex]::IsMatch($body, "powercfg\s+/(change|set|s\b|x\b)|Set-ItemProperty|New-ItemProperty|Remove-Item|reg(\.exe)?\s+add|Stop-|Start-ScheduledTask|Restart-|Set-Service")) $false
+    $b0 = $src.IndexOf('if ($Step -eq "baseline")')
+    $bl = $src.Substring($b0, $src.IndexOf('"--write-baseline"', $b0) - $b0)
+    Check "baseline runs preflight first and stops on FAIL" ($bl.Contains("Run-Preflight") -and ($bl -match 'if \(\$pf\.exit\) \{ Die')) $true
     if ($TestTasks) {
         $tn = "Dewako Selftest Watchdog"
         try {
