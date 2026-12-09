@@ -34,12 +34,19 @@ unaffected).
   open: the trigger of the 27 Nov database error is unknown (the old code did not log its message; the new code does).
 - **Windows watchdog:** restarts an engine with no bot decision for over 255 min (one 4h candle + 15 min), or with no engine process. A freeze is
   therefore detected after 255-260 min, not at once. It reads the engine log: a bot that stops logging decisions for any reason is restarted.
-- **Linux watchdog:** none on `main`. The Linux script is in unmerged PR #40 and its systemd unit restarts only a process that exits.
+- **Linux watchdog:** none on `main`, by owner decision (deferred, see below). The Linux script is in unmerged PR #40.
 - **Decision matching:** compares entries only (exits, stops and position management are not compared); it needs Binance public data from the
   machine that runs it; it covers the Dewako ETH 1.0 bot only; NEAR marks a close within 0.05% of a threshold.
 - **Plumbing Test 0.1:** experimental (no LIVE bot, no selector, no live switch); PAPER, ETH/USDT 1h only; its own loss streak and cooldown;
   its fees count against the shared wallet's account-wide limits, so it runs 3-4 days, not 30 (at about 25-35 USDT a day it would reach the
   10% drawdown limit, which blocks Dewako ETH 1.0, in roughly 30-40 days).
+
+## Owner decision: Linux deployment (9 Dec 2026): DEFERRED, conditional future approval
+Windows (the local laptop) is the approved development and paper-qualification environment. Linux deployment is not authorised, PR #40
+stays unmerged and Linux watchdog work is deferred. Linux may be reconsidered only after all of: (1) Phase 5 paper qualification completed;
+(2) profitability demonstrated after all trading costs; (3) out-of-sample performance independently evaluated; (4) operational reliability
+and recovery evidence documented; (5) no unresolved critical accounting or risk-control defects. This decision is not Phase 5 acceptance and
+does not authorise live trading, which stays LOCKED.
 
 ## Remaining limitations
 1. **Replay fees (owner decision):** the simulated exchange used by the historical replay does not report `Order.fee`, so replayed positions
@@ -57,5 +64,4 @@ unaffected).
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
 the accounting review, if approved), verifies status and the test bot, and records the baseline. Owner decisions open: (1) accept or reject
-the Phase 4 re-qualification evidence; (2) replay fees (limitation 1); (3) whether a Linux host is used, and if so the decision-age watchdog
-for PR #40.
+the Phase 4 re-qualification evidence; (2) replay fees (limitation 1). Linux: decided 9 Dec 2026 (deferred).
