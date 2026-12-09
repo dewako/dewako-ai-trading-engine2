@@ -18,7 +18,7 @@ never selected), and its results are never evidence about any strategy.
   else. Never applied to LIVE.
 - The scope-level streak columns in `risk_state` are still written but no longer decide anything.
 
-## Running it (after #42, #43 and #44 are merged and `-Action setup` has updated the laptop)
+## Running it (after `-Action setup` has updated the laptop to a `main` that contains #42-#45 and #47, merged 9 Dec 2026)
 All from the repo's `scripts\windows` folder; `-Step report` is the default and is read-only.
 1. `.\dewako_paper.ps1 -Action status`: the engine is healthy.
 2. `.\dewako_paper.ps1 -Action testbot -Step start`: refuses if live trading is ENABLED, if the engine has no Plumbing Test 0.1 or no
@@ -37,21 +37,32 @@ All from the repo's `scripts\windows` folder; `-Step report` is the default and 
 
 ## Pass criteria for the test bot (decided before it runs)
 1. At least 20 completed round trips.
-2. The accounting check is OK when nothing is open: paper cash = 10,000 + sum(net realised P&L of closed positions, as the engine books
-   it), to the cent, with no reconstructed fees for trades made after the upgrade.
+2. The accounting check is OK when nothing is open: paper cash = 10,000 + sum(net result of closed positions), to the cent, and the
+   report shows no `NOT_REPORTED` or reconstructed fee for any trade made after the upgrade.
 3. At least one engine restart while a test position is open, with the position and its stop recovered and the position later closed.
 4. Dewako ETH 1.0 unaffected: `-Action verify` shows only MATCH (or the known MISSED) for its candles; its loss streak is untouched by the
    test bot's losses.
 
-## Fees in the engine's books (found 1 Dec 2026, fixed by migration 13, PR #46)
-Before the fix, `positions.realized_pnl` was (exit - entry) x quantity before fees and `trades.fee` was always 0, while the paper wallet was
-charged 0.1% per side, so a trade that won before fees but lost after them reset the loss streak. Now:
-- every trade row carries the fee the venue reports for that fill (`Order.fee`, total for the order; the paper exchange reports it);
-- a position keeps its entry fees (`entry_fees`) and charges them, with each exit fill's fee, to realised P&L as it is reduced, so a closed
-  position's `realized_pnl` is after every fee (`fees_included = 1`), and the loss streak sees the net result;
-- positions and trades from before the fix keep the old arithmetic (`fees_included = 0`); the ledger report reconstructs their fees.
-- A venue that does not report fees (`Order.fee` None) is booked with fee 0. No live adapter exists; one must report fees before it is used.
+## Fees in the engine's books (found 1 Dec 2026; PR #47 with migration 13; provenance and legacy handling: migration 14)
+Before migration 13, `positions.realized_pnl` was before fees and `trades.fee` was always 0, while the paper wallet was charged 0.1% per
+side, so a trade that won before fees but lost after them reset the loss streak. Now:
+- `Order.fee` is the order's cumulative fee reported by the venue (`None` = not reported; the paper exchange reports it). Each update books
+  only what is not booked yet: a new fill gets it on its trade row, an update without new quantity (a late or corrected fee) adds it to
+  the order's last trade (`FEE_ADJUSTED` in the audit log), a repeated response books nothing, and a total below what is booked is never
+  un-booked (`FEE_REPORT_DECREASED`).
+- `trades.fee_source` (migration 14) says what a fee is: `REPORTED` (a 0 is a real 0), `NOT_REPORTED` (booked as 0, real fee unknown),
+  `LEGACY` (written before migration 13: 0 although the paper wallet was charged), `ZERO_UNVERIFIED` (a 0 written between migrations 13
+  and 14, when a reported zero and a missing report were stored alike).
+- A position keeps its pending entry fees (`entry_fees`) and charges them, with each exit fee, to realised P&L as it is reduced;
+  `fees_charged` says how much of its fees are inside `realized_pnl`, and `fee_basis` says how its books started: `NET` (opened after
+  migration 13), `LEGACY` (before), `ADOPTED` (a LEGACY paper position whose pre-migration entry fee was reconstructed at the paper
+  exchange's own rate at its first fill after migration 14, recorded as a `FEE_BASIS_ADOPTED` position event). No recorded fee or
+  realised P&L is rewritten by a migration.
+- The ledger report computes each closed position's net result as `realized_pnl - (its trades' fees - fees_charged)` and reconstructs a fee
+  only for `LEGACY` trades.
 
 ## Not verified
-The ledger report is tested on fills made by the real Execution Engine and paper exchange in a test database; the PowerShell `testbot`
-action only by the CI selftest (its pure helpers) on Windows. Its API calls run for the first time on the laptop.
+Fee accounting is tested on fills made by the real Execution Engine and paper exchange, and on scripted venue reports (cumulative, late,
+lower, missing), in test databases; migration 14 on a database built at migration 13 (`tests/test_fee_accounting.py`). None of it has run
+on the laptop. The PowerShell `testbot` action is tested only by the CI selftest (its pure helpers) on Windows; its API calls run for the
+first time on the laptop.

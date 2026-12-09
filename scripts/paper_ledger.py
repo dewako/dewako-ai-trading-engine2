@@ -1,15 +1,17 @@
 """Paper ledger report and qualification baseline. READ-ONLY: opens the engine database in read-only mode and never writes to it.
 
 Per bot: completed round trips (closed positions), open positions with their stops, realised P&L before fees, fees and the net result.
-Fees are the ones the engine records per trade (since the fee fix, migration 13); trades from an older engine have fee 0 and get a
-reconstructed fee (quantity x price x fee rate per side), so a database that spans the upgrade still reconciles. Account: paper cash, equity, daily P&L and drawdown from the risk state, each
+Fees are the ones the engine records per trade. Only trades marked fee_source LEGACY (written before migration 13 with fee 0 although
+the paper wallet was charged) get a reconstructed fee (quantity x price x fee rate per side); a recorded 0 is otherwise a real 0. Account: paper cash, equity, daily P&L and drawdown from the risk state, each
 bot's own loss streak.
 
 Accounting check (the test bot's pass criterion 2), only when nothing is open (cash then holds everything):
-    paper cash == initial cash + sum(net realised P&L of closed positions)          to the cent
+    paper cash == initial cash + sum(net result of closed positions)                to the cent
+    net result of a position = realized_pnl - (its trades' fees - fees_charged)
 With open positions the check is DEFERRED, never passed.
 
-FEE GAP (found 1 Dec 2026, fixed by migration 13): before the fix positions.realized_pnl was before fees and trades.fee was 0.
+FEE GAP (found 1 Dec 2026; PR #47, migration 13; provenance and legacy handling: migration 14). Before migration 13
+positions.realized_pnl was before fees and trades.fee was 0.
 
 usage:
   python scripts/paper_ledger.py --db <paper-state>/dewako_trading.db [--json]
@@ -39,23 +41,40 @@ def _has_column(c, table: str, col: str) -> bool:
 
 
 def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: float = FEE_RATE, environment: str = "PAPER") -> dict:
-    """Per bot and per position. A trade's fee is the recorded one (migration 13 on); a trade recorded with fee 0 by an older engine gets
-    a reconstructed fee (quantity x price x fee_rate). A position with fees_included has its realized_pnl after fees already; an older one
-    is before fees, and its trades' fees are subtracted here."""
+    """Per bot and per position. A trade's fee is the recorded one, whatever its amount (a recorded 0 is a real 0), except a trade
+    whose fee_source is LEGACY (written before migration 13 with fee 0 although the paper wallet was charged): only that one gets a
+    reconstructed fee, quantity x price x fee_rate. A closed position's net result is
+        realized_pnl - (its trades' fees - fees_charged)
+    where fees_charged is what the engine already put inside realized_pnl, so the formula holds for NET, ADOPTED and LEGACY books.
+    A database from before migration 14 has no fee_source / fees_charged: they are derived from fees_included as migration 14 does."""
     bots = {r["bot_id"]: dict(r) for r in c.execute("SELECT * FROM bots ORDER BY bot_id")}
-    new_books = _has_column(c, "positions", "fees_included")
-    fi = "p.fees_included" if new_books else "0"
-    fee_sql = "CASE WHEN t.fee > 0 THEN t.fee ELSE t.quantity*t.price*? END"
+    has13 = _has_column(c, "positions", "fees_included")
+    has14 = _has_column(c, "trades", "fee_source")
+    if has14:
+        src = "t.fee_source"
+    elif has13:
+        src = ("CASE WHEN t.fee > 0 THEN 'REPORTED' WHEN (SELECT fees_included FROM positions WHERE id=t.position_id) = 1 "
+               "THEN 'ZERO_UNVERIFIED' ELSE 'LEGACY' END")
+    else:
+        src = "CASE WHEN t.fee > 0 THEN 'REPORTED' ELSE 'LEGACY' END"
+    eff = f"CASE WHEN ({src}) = 'LEGACY' THEN t.quantity*t.price*? ELSE t.fee END"
+    charged = ("p.fees_charged" if has14 else
+               "CASE WHEN p.fees_included = 1 THEN (SELECT COALESCE(SUM(t2.fee),0) FROM trades t2 WHERE t2.position_id=p.id) - p.entry_fees ELSE 0 END"
+               if has13 else "0")
+    basis = "p.fee_basis" if has14 else ("CASE WHEN p.fees_included = 1 THEN 'NET' ELSE 'LEGACY' END" if has13 else "'LEGACY'")
     per: dict[str, dict] = {}
+    sources: dict[str, int] = {}
+    for r in c.execute(f"SELECT ({src}) AS s, COUNT(*) AS n FROM trades t WHERE t.environment=? GROUP BY 1", (environment,)):
+        sources[r["s"] or "NONE"] = r["n"]
     for bot_id in sorted(set(bots) | {r[0] for r in c.execute("SELECT DISTINCT bot_id FROM positions WHERE environment=?", (environment,))}):
         pos = [dict(r) for r in c.execute(
-            f"SELECT p.id, p.symbol, p.side, p.quantity, p.average_price, p.stop_loss, p.status, p.opened_at, p.realized_pnl, {fi} AS fees_included, "
-            f"(SELECT COALESCE(SUM({fee_sql}),0) FROM trades t WHERE t.position_id=p.id) AS fees, "
-            f"(SELECT COUNT(*) FROM trades t WHERE t.position_id=p.id AND t.fee = 0) AS fees_reconstructed "
+            f"SELECT p.id, p.symbol, p.side, p.quantity, p.average_price, p.stop_loss, p.status, p.opened_at, p.realized_pnl, "
+            f"({basis}) AS fee_basis, ({charged}) AS fees_charged, "
+            f"(SELECT COALESCE(SUM({eff}),0) FROM trades t WHERE t.position_id=p.id) AS fees "
             "FROM positions p WHERE p.bot_id=? AND p.environment=? ORDER BY p.id", (fee_rate, bot_id, environment))]
         closed = [p for p in pos if p["status"] == "CLOSED"]
-        open_rows = [{k: v for k, v in p.items() if k not in ("fees", "fees_included", "fees_reconstructed")} for p in pos if p["status"] != "CLOSED"]
-        net_closed = sum(p["realized_pnl"] if p["fees_included"] else p["realized_pnl"] - p["fees"] for p in closed)
+        open_rows = [{k: v for k, v in p.items() if k not in ("fees", "fees_charged")} for p in pos if p["status"] != "CLOSED"]
+        net_closed = sum(p["realized_pnl"] - (p["fees"] - p["fees_charged"]) for p in closed)
         fees_closed = sum(p["fees"] for p in closed)
         fills = c.execute("SELECT COUNT(*) FROM trades t JOIN orders o ON o.id=t.order_id WHERE o.bot_id=? AND t.environment=?",
                           (bot_id, environment)).fetchone()[0]
@@ -65,7 +84,7 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
             timeframe=bots.get(bot_id, {}).get("timeframe"), environment=bots.get(bot_id, {}).get("environment"),
             round_trips=len(closed), fills=fills, open_positions=open_rows,
             realized_before_fees=round(net_closed + fees_closed, 6), fees=round(fees_closed, 6), net=round(net_closed, 6),
-            fees_reconstructed=sum(p["fees_reconstructed"] for p in pos))
+            fee_bases=sorted({p["fee_basis"] for p in pos}))
     streaks = {r["bot_id"]: dict(consecutive_losses=r["consecutive_losses"], last_loss_at=r["last_loss_at"])
                for r in _rows(c, "SELECT * FROM bot_risk_state")}
     cash_row = c.execute("SELECT cash, updated_at, bot_id FROM paper_accounts ORDER BY updated_at DESC LIMIT 1").fetchone()
@@ -84,10 +103,15 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
         diff = cash - expected
         check = dict(result="OK" if abs(diff) < CENT else "MISMATCH", cash=round(cash, 6), expected=round(expected, 6), difference=round(diff, 6))
     counts = {t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("orders", "trades", "positions")}
-    recon = sum(b["fees_reconstructed"] for b in per.values())
-    note = ("every fee is as the engine recorded it" if not recon else
-            f"{recon} trade(s) from before the fee fix have fee 0: their fees are reconstructed at {fee_rate:.4f} per side")
-    return dict(bots=per, loss_streaks=streaks, account=account, accounting_check=check, counts=counts, fee_gap=note)
+    notes = []
+    if sources.get("LEGACY"):
+        notes.append(f"{sources['LEGACY']} trade(s) from before migration 13: fee reconstructed at {fee_rate:.4f} per side")
+    if sources.get("NOT_REPORTED"):
+        notes.append(f"{sources['NOT_REPORTED']} trade(s) whose venue reported no fee: booked as 0, real fee unknown")
+    if sources.get("ZERO_UNVERIFIED"):
+        notes.append(f"{sources['ZERO_UNVERIFIED']} trade(s) with fee 0 from before migration 14: a reported zero or a missing report")
+    note = "; ".join(notes) or "every fee is as the venue reported it"
+    return dict(bots=per, loss_streaks=streaks, account=account, accounting_check=check, counts=counts, fee_sources=sources, fee_gap=note)
 
 
 def _rows(c, q):
