@@ -541,8 +541,19 @@ if ($Action -eq "selftest") {
     Check "preflight: warnings alone exit 0" (Preflight-ExitCode @((Pf "a" "PASS" ""), (Pf "b" "WARNING" ""))) 0
     Check "preflight: one FAIL exits 1" (Preflight-ExitCode @((Pf "a" "PASS" ""), (Pf "b" "FAIL" ""))) 1
     $src = Get-Content $PSCommandPath -Raw
-    $body = $src.Substring($src.IndexOf("function Run-Preflight"), $src.IndexOf("function Show-Preflight") - $src.IndexOf("function Run-Preflight"))
-    Check "preflight is read-only: no setting changed" ([regex]::IsMatch($body, "powercfg\s+/(change|set|s\b|x\b)|Set-ItemProperty|New-ItemProperty|Remove-Item|reg(\.exe)?\s+add|Stop-|Start-ScheduledTask|Restart-|Set-Service")) $false
+    # Read-only proof from the parsed code, not its text (remediation advice may name setting commands, the probes must not run them):
+    # every command Run-Preflight runs is a reader, or one of the three it needs for its own report (New-Item, New-Object, Set-Content).
+    $tree = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$null)
+    $fn = $tree.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "Run-Preflight" }, $true)
+    $ran = @($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+    $bad = @($ran | Where-Object {
+        $nm = "" + $_.GetCommandName()
+        (($nm -match '^(Set|New|Remove|Stop|Start|Restart|Rename|Move|Clear|Disable|Enable|Register|Unregister|Suspend|Resume)-') -and ($nm -notin @("New-Item", "New-Object", "Set-Content"))) -or
+        ($nm -in @("reg", "reg.exe", "bcdedit", "sc", "sc.exe", "shutdown", "net")) -or
+        (($nm -eq "powercfg") -and ($_.CommandElements[1].Extent.Text -ne "/q"))
+    } | ForEach-Object { $_.Extent.Text })
+    Check "preflight runs commands (found)" ($ran.Count -gt 5) $true
+    Check "preflight is read-only: no setting-changing command run" ($bad -join " | ") ""
     $b0 = $src.IndexOf('if ($Step -eq "baseline")')
     $bl = $src.Substring($b0, $src.IndexOf('"--write-baseline"', $b0) - $b0)
     Check "baseline runs preflight first and stops on FAIL" ($bl.Contains("Run-Preflight") -and ($bl -match 'if \(\$pf\.exit\) \{ Die')) $true
