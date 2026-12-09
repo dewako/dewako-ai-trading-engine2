@@ -236,7 +236,7 @@ function Run-Preflight {
     $db = Join-Path $State "dewako_trading.db"
     if (-not (Test-Path $db)) { $r.Add((Pf "database" "FAIL" "not found: $db" "Run -Action setup.")) }
     else {
-        $out = ("" + (Native { & $Py -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'?mode=ro',uri=True,timeout=10); print(c.execute('PRAGMA quick_check').fetchone()[0], c.execute('SELECT MAX(version) FROM schema_version').fetchone()[0])" $db 2>&1 | Select-Object -Last 1))).Trim()
+        $out = ("" + (Native { & $Py -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'?mode=ro',uri=True,timeout=10); print(c.execute('PRAGMA quick_check').fetchone()[0], c.execute('SELECT MAX(version) FROM schema_version').fetchone()[0])" $db 2>&1 } | Select-Object -Last 1)).Trim()
         if ($out -match "^ok (\d+)$") { $r.Add((Pf "database" "PASS" "readable, integrity ok, schema version $($Matches[1])")) }
         else { $r.Add((Pf "database" "FAIL" "read-only check failed: $out" "Do not start the baseline; send this output.")) }
     }
