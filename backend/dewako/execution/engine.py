@@ -500,12 +500,25 @@ class ExecutionEngine:
             self.orders.transition(order_id, from_state, target, f"EXCHANGE_{res.status.value}", correlation_id=cid,
                                    exchange_order_id=res.exchange_order_id, filled=res.filled, avg_fill_price=res.price,
                                    exchange_response=res.model_dump(mode="json"), conn=c)
+            # res.fee is the order's TOTAL fee so far (cumulative), or None when the venue reports none. What is not booked yet belongs to
+            # this update: with new quantity it goes on the new trade row, without it (a late or corrected fee) onto the order's last
+            # trade. A repeated response books nothing; a total below what is booked is never "un-booked", only audited.
+            fee, fee_source, late_fee = 0.0, "NOT_REPORTED", 0.0
+            if res.fee is not None:
+                fee_source = "REPORTED"
+                booked = c.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE order_id=?", (order_id,)).fetchone()[0]
+                unbooked = res.fee - booked
+                if unbooked < -1e-9:
+                    self.audit.record("FEE_REPORT_DECREASED", "WARNING", cid, resource=f"order:{order_id}",
+                                      metadata={"reported_total": res.fee, "booked": booked}, conn=c)
+                elif delta > 0:
+                    fee = max(unbooked, 0.0)
+                elif unbooked > 1e-9:
+                    late_fee = unbooked
             if delta > 0 and res.price:
-                fee = 0.0
-                if res.fee is not None:      # the venue reports the order's total fee; this fill's share is what is not booked yet
-                    booked = c.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE order_id=?", (order_id,)).fetchone()[0]
-                    fee = max(res.fee - booked, 0.0)
-                pnl_info = self._apply_fill(c, o, delta, res.price, res.exchange_order_id or "", res.filled, adapter, fee)
+                pnl_info = self._apply_fill(c, o, delta, res.price, res.exchange_order_id or "", res.filled, adapter, fee, fee_source)
+            elif late_fee > 0:
+                self._apply_late_fee(c, o, late_fee, risk_scope)
             if target in (S.FILLED,):
                 c.execute("UPDATE signals SET status='EXECUTED' WHERE signal_id=(SELECT i.signal_id FROM execution_intents i WHERE i.id=?)", (o["intent_id"],))
                 self.audit.record("ORDER_FILLED", "OK", cid, resource=f"order:{order_id}", metadata={"filled": res.filled}, conn=c)
@@ -521,10 +534,34 @@ class ExecutionEngine:
             out = "EXECUTED"
         return ExecResult(out, order_id, target.value)
 
-    def _apply_fill(self, c, o: dict, delta: float, price: float, ex_oid: str, total_filled: float, adapter: ExchangeAdapter, fee: float = 0.0):
+    def _apply_late_fee(self, c, o: dict, amount: float, risk_scope: str) -> None:
+        """A fee reported after its fill (no new quantity). Added to the order's last trade row; an entry fee of a position still open
+        joins its entry_fees, any other is charged to realised P&L now (fees_charged and daily realised P&L follow). Audited."""
+        t = c.execute("SELECT id, position_id, side FROM trades WHERE order_id=? ORDER BY id DESC LIMIT 1", (o["id"],)).fetchone()
+        if t is None:
+            self.audit.record("FEE_WITHOUT_FILL", "WARNING", o["correlation_id"], resource=f"order:{o['id']}", metadata={"fee": amount}, conn=c)
+            return
+        c.execute("UPDATE trades SET fee=fee+?, fee_source='REPORTED' WHERE id=?", (amount, t["id"]))
+        p = c.execute("SELECT id, status, side FROM positions WHERE id=?", (t["position_id"],)).fetchone() if t["position_id"] else None
+        where = "no position"
+        if p is not None and p["status"] != "CLOSED" and p["side"] == t["side"]:
+            c.execute("UPDATE positions SET entry_fees=entry_fees+?, updated_at=? WHERE id=?", (amount, now_iso(), p["id"]))
+            where = "entry_fees"
+        elif p is not None:
+            c.execute("UPDATE positions SET realized_pnl=realized_pnl-?, fees_charged=fees_charged+?, updated_at=? WHERE id=?",
+                      (amount, amount, now_iso(), p["id"]))
+            self.risk_state.record_fee_adjustment(risk_scope, -amount, conn=c)
+            where = "realized_pnl"
+        self.audit.record("FEE_ADJUSTED", "OK", o["correlation_id"], resource=f"order:{o['id']}",
+                          metadata={"fee": amount, "trade": t["id"], "charged_to": where}, conn=c)
+
+    def _apply_fill(self, c, o: dict, delta: float, price: float, ex_oid: str, total_filled: float, adapter: ExchangeAdapter, fee: float = 0.0,
+                    fee_source: str = "NOT_REPORTED"):
         """Trade row (with its fee) + position + paper cash, in the caller's transaction. Returns (realized_pnl after fees or None, equity)."""
         pnl = None
         pid = None
+        # A paper venue charged pre-migration-13 entry fees at its own rate: that rate lets a LEGACY position be adopted (positions.py).
+        legacy_rate = getattr(adapter, "fee_rate", None) if o["exchange"] == "paper" else None
         if o["side"] == "BUY":
             lv = c.execute("SELECT s.stop_price, s.take_profit_price FROM signals s JOIN execution_intents i ON i.signal_id=s.signal_id "
                            "WHERE i.id=?", (o["intent_id"],)).fetchone()
@@ -532,7 +569,7 @@ class ExecutionEngine:
                 pid = self.positions.open_or_add(c, bot_id=o["bot_id"], exchange=o["exchange"], environment=o["environment"], symbol=o["symbol"],
                                                  side="BUY", quantity=delta, price=price, market_type=o["market_type"], order_id=o["id"],
                                                  correlation_id=o["correlation_id"], stop_loss=lv["stop_price"] if lv else None,
-                                                 take_profit=lv["take_profit_price"] if lv else None, fee=fee)
+                                                 take_profit=lv["take_profit_price"] if lv else None, fee=fee, legacy_fee_rate=legacy_rate)
             except PositionError as e:
                 # A real fill that cannot be turned into a PROTECTED position (for example no stop was recorded for the signal). No unprotected
                 # position is invented; the fill is kept as a trade row and a CRITICAL incident plus reconciliation require a human decision.
@@ -543,14 +580,15 @@ class ExecutionEngine:
             try:
                 pid, pnl, _ = self.positions.reduce(c, bot_id=o["bot_id"], exchange=o["exchange"], environment=o["environment"], symbol=o["symbol"],
                                                     quantity=delta, price=price, exchange_confirmed=True, order_id=o["id"],
-                                                    correlation_id=o["correlation_id"], fee=fee)
+                                                    correlation_id=o["correlation_id"], fee=fee, legacy_fee_rate=legacy_rate)
             except PositionError as e:
                 # The exchange reports a fill that the local books cannot apply. The fill is real, so it is recorded (trade row without a
                 # position); the divergence is surfaced after this transaction commits (incident + reconciliation), never raised.
                 pid, pnl = None, None
                 self._unapplied.append((o["id"], o["exchange"], o["environment"], f"{e}; fill {delta:g} @ {price:g}", o["correlation_id"]))
-        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,exchange_trade_id,correlation_id,created_at,position_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                  (o["id"], o["environment"], o["symbol"], o["side"], delta, price, fee, f"{ex_oid}:{total_filled:.10f}", o["correlation_id"], now_iso(), pid))
+        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,fee_source,exchange_trade_id,correlation_id,created_at,position_id) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (o["id"], o["environment"], o["symbol"], o["side"], delta, price, fee, fee_source,
+                                                       f"{ex_oid}:{total_filled:.10f}", o["correlation_id"], now_iso(), pid))
         equity = None
         if o["environment"] == "PAPER" and hasattr(adapter, "cash"):
             c.execute("INSERT INTO paper_accounts(bot_id,cash,updated_at) VALUES (?,?,?) ON CONFLICT(bot_id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",

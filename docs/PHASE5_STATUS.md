@@ -1,0 +1,61 @@
+# Phase 5 status (paper trading qualification)
+
+Written 9 Dec 2026 against `main` = `9d54295` (PRs #42-#45 and #47 merged) plus the accounting review branch `phase5-accounting-review`.
+Live trading: LOCKED. Testnet: not enabled. Phase 6: not started. Nothing here is evidence that any strategy is profitable.
+
+## Roadmap position (the 10-phase roadmap is unchanged)
+- **Phase 4 (Backtesting):** `PHASE5_2_STAGE3_IMPLEMENTATION_PLAN.md` section 0 merged the Phase 4 re-qualification into Phase 5.2 Stage 3,
+  so Stage 3A and 3B (`PHASE5_2_STAGE3A_FINAL_AUDIT.md`, `PHASE5_2_STAGE3B_FINAL_AUDIT.md`, both "PASSED, research foundation only") are its
+  evidence. The paragraph after section 0 in that plan still describes Phase 4 as a separate milestone "after Stage 3, before Phase 6": that is
+  the earlier draft. **The repository does not record that the owner accepted the Phase 4 re-qualification.** It is listed below as an
+  owner decision, not assumed.
+- **Phase 5 (Paper trading):** Stage 3 research foundation passed. Operational paper qualification (below) has **not started**.
+
+## What paper qualification requires (owner-approved, 1 Dec 2026)
+The 30 days start when `-Action testbot -Step baseline` has written `paper-state\qualification-baseline-<UTC>.json` after `-Action setup`,
+`-Action status` and `-Action testbot -Step start` were verified; a restart inside the 30 days is an event recorded in the period, not a
+reason to reset the clock. Pass needs: no unexplained stop and no gap over 255 minutes without a bot decision; every Dewako ETH 1.0 candle
+evaluated and matching the backtest (`-Action verify`: only MATCH, NEAR or explained MISSED/NOT_EVALUATED); the test bot's criteria in
+`PAPER_TEST_BOT.md` (at least 20 round trips, cash reconciled to the cent, one restart with an open test position recovered, Dewako ETH 1.0
+unaffected).
+
+## Evidence held (and what it is not)
+| Item | Evidence | Not shown |
+|---|---|---|
+| Old-code paper run 13 Nov - 9 Dec on the owner's laptop | owner-pasted logs: candles on time, outages recovered by themselves; 25 Nov external kill (9 min); 27-28 Nov freeze (18 h, 3 candles never evaluated, no alarm) | it ran code before #42-#47, so it does not count toward qualification |
+| Decision matching, 13 Nov - 1 Dec | owner-pasted `verify_decisions.py` output: 106 MATCH, 3 MISSED (the freeze), 1 NEAR, 0 MISMATCH | only "no setup" decisions; no live entry signal has occurred yet |
+| Worker freeze fix (#42) | regression tests reproduce the 27 Nov freeze and pass with the fix; CI | never run on the laptop |
+| Windows decision-age watchdog (#42) | its decision rules in the Windows CI selftest (PowerShell 5.1 and 7) | it has never restarted a real engine |
+| Per-bot streak, Plumbing Test, `testbot`, ledger, fee accounting (#44, #45, #47, this review) | unit and integration tests on the real Execution Engine and paper exchange; mutation checks; CI | none of it has run on the laptop; `testbot`'s API calls have never run against a real engine |
+| Laptop upgrade to `9d54295` | none received | whether `-Action setup` has run |
+
+## Operational review (Work 5)
+- **Worker recovery:** a failed health write is logged and the worker retries; a task that ends outside `stop()` is logged CRITICAL. Still
+  open: the trigger of the 27 Nov database error is unknown (the old code did not log its message; the new code does).
+- **Windows watchdog:** restarts an engine with no bot decision for over 255 min (one 4h candle + 15 min), or with no engine process. A freeze is
+  therefore detected after 255-260 min, not at once. It reads the engine log: a bot that stops logging decisions for any reason is restarted.
+- **Linux watchdog:** none on `main`. The Linux script is in unmerged PR #40 and its systemd unit restarts only a process that exits.
+- **Decision matching:** compares entries only (exits, stops and position management are not compared); it needs Binance public data from the
+  machine that runs it; it covers the Dewako ETH 1.0 bot only; NEAR marks a close within 0.05% of a threshold.
+- **Plumbing Test 0.1:** experimental (no LIVE bot, no selector, no live switch); PAPER, ETH/USDT 1h only; its own loss streak and cooldown;
+  its fees count against the shared wallet's account-wide limits, so it runs 3-4 days, not 30 (at about 25-35 USDT a day it would reach the
+  10% drawdown limit, which blocks Dewako ETH 1.0, in roughly 30-40 days).
+
+## Remaining limitations
+1. **Replay fees (owner decision):** the simulated exchange used by the historical replay does not report `Order.fee`, so replayed positions
+   and the replay's loss streak are booked before fees, while paper trading now books after fees. The replay's own metrics include fees.
+   Making the simulated exchange report fees would change replay outcomes (loss-streak latches) and stored Stage 3 runs, so it is not done
+   without the owner's approval.
+2. A fee reported after its fill is booked once and lowers realised P&L and daily realised P&L, but the loss streak, already decided for that
+   trade, is not re-decided.
+3. A venue that reports no fee books 0 (`NOT_REPORTED`); no live adapter exists, and one must report fees before it is used.
+4. A LEGACY position on a non-paper venue cannot be adopted (no known rate): its fees recorded after migration 14 are charged, its
+   pre-migration entry fee is not.
+5. `ZERO_UNVERIFIED` rows (fee 0 written between migrations 13 and 14) cannot be told apart; they are kept as recorded, never reconstructed.
+6. The ledger report reads the latest `paper_accounts` row as the one shared paper wallet.
+
+## Phase 5 acceptance
+**NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
+the accounting review, if approved), verifies status and the test bot, and records the baseline. Owner decisions open: (1) accept or reject
+the Phase 4 re-qualification evidence; (2) replay fees (limitation 1); (3) whether a Linux host is used, and if so the decision-age watchdog
+for PR #40.

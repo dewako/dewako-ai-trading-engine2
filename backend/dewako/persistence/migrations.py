@@ -366,6 +366,23 @@ CREATE TABLE bot_risk_state (
 ALTER TABLE positions ADD COLUMN entry_fees REAL NOT NULL DEFAULT 0;
 ALTER TABLE positions ADD COLUMN fees_included INTEGER NOT NULL DEFAULT 0;
 """),
+    # Fee provenance (Phase 5 accounting review, Dec 2026). Adds columns and labels existing rows; no recorded amount is changed.
+    # trades.fee_source: REPORTED (the venue reported it; 0 is a real zero), NOT_REPORTED (the venue gave none; booked as 0),
+    #   LEGACY (written before migration 13: fee 0 although a paper wallet was charged), ZERO_UNVERIFIED (fee 0 written between
+    #   migrations 13 and 14, where a reported zero and a missing report were stored alike).
+    # positions.fees_charged: fees already inside realized_pnl. positions.fee_basis: NET (opened after migration 13), LEGACY (before),
+    #   ADOPTED (LEGACY whose paper entry fee was reconstructed at its first fill after this migration).
+    (14, "fee_provenance", """
+ALTER TABLE trades ADD COLUMN fee_source TEXT;
+ALTER TABLE positions ADD COLUMN fees_charged REAL NOT NULL DEFAULT 0;
+ALTER TABLE positions ADD COLUMN fee_basis TEXT NOT NULL DEFAULT 'NET';
+UPDATE positions SET fee_basis = CASE WHEN fees_included = 1 THEN 'NET' ELSE 'LEGACY' END;
+UPDATE trades SET fee_source = CASE WHEN fee > 0 THEN 'REPORTED'
+                                    WHEN position_id IN (SELECT id FROM positions WHERE fee_basis = 'NET') THEN 'ZERO_UNVERIFIED'
+                                    ELSE 'LEGACY' END;
+UPDATE positions SET fees_charged = COALESCE((SELECT SUM(t.fee) FROM trades t WHERE t.position_id = positions.id), 0) - entry_fees
+ WHERE fee_basis = 'NET';
+"""),
 ]
 
 # Statements that differ by dialect (triggers/functions contain semicolons and cannot be translated). They run inside the same
