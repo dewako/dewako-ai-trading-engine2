@@ -26,11 +26,15 @@ All from the repo's `scripts\windows` folder; `-Step report` is the default and 
    30 minutes and it would skip the next entry), verifies that no other limit changed, creates the bot only if it does not exist, refuses an
    existing `plumbing-test` with another configuration, enables it, and checks that the Dewako ETH 1.0 bot row is byte-for-byte unchanged
    (if not, it disables the test bot again and stops with FAILED). It never restarts the engine or resets a balance.
-3. `.\dewako_paper.ps1 -Action preflight` (read-only, owner-approved 9 Dec 2026): AC power, sleep and hibernate on AC power, Windows Update
-   pause and active hours, pending restart, engine process and worker health, recent bot decision, database (read-only integrity check),
-   Binance reachability and disk space, each PASS, WARNING or FAIL with the exact fix to apply yourself. It changes no setting. Exit code 1
-   when a critical check fails. Its report is written to `paper-state\logs\preflight-<UTC>.json`. Passing it does not guarantee
-   uninterrupted operation.
+3. `.\dewako_paper.ps1 -Action preflight` (read-only, owner-approved 9 Dec 2026): each check PASS, WARNING or FAIL with the exact fix to
+   apply yourself; exit code 1 when a critical check fails. AC power; sleep and hibernate on AC power; Windows Update pause and active hours
+   (both ends must be valid hours; active hours only stop automatic restarts inside them); pending restart; engine process; engine readiness
+   from the `/health` body (HTTP 200 alone is not healthy: it is also returned for `not_ready`); worker health and market-data freshness from
+   the engine database (read-only: every critical worker HEALTHY; `market_data` and `price_refresh` succeeded within 10 minutes); recent bot
+   decision; database integrity; Binance endpoint reachability (reachability only, not market-data freshness); disk space. Each run writes a
+   new report `paper-state\logs\preflight-<UTC with milliseconds>-<random>.json` and never replaces an earlier one. It changes no setting:
+   the selftest proves from the parsed code that `Run-Preflight` and every function it calls run no command that writes, except the report
+   writer. Passing it does not guarantee uninterrupted operation.
 4. `.\dewako_paper.ps1 -Action testbot -Step baseline`: runs the preflight first and writes nothing if any check FAILs; writes `paper-state\qualification-baseline-<UTC>.json` (git commit, UTC time, bots,
    limits, health, runs.log tail, ledger and counts). Never overwrites. The 30-day count starts from this file's time.
 5. `.\dewako_paper.ps1 -Action testbot` (report) at any time: both bots, round trips, open positions with stops, P&L before fees, fees, net,
