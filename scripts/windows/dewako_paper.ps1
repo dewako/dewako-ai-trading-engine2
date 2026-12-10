@@ -712,6 +712,7 @@ if ($Action -eq "selftest") {
     Check-Cases "preflight: database" "Database-Verdict" $T.database
     Check-Cases "preflight: worker health" "Workers-Verdict" $T.workers
     Check-Cases "preflight: market data freshness" "Freshness-Verdict" $T.fresh
+    Check "preflight: freshness names a worker that never succeeded" ((Freshness-Verdict $T.fresh[2].a[0] $n).detail -match "price_refresh never succeeded") $true
     Check "preflight: ping wording says reachability only" ((Ping-Verdict $true "").detail -match "reachability only, not market-data freshness") $true
     Check "preflight: active hours wording promises no restart-free time" ((ActiveHours-Verdict 8 17).detail -match "may still restart") $true
     Check "preflight: warnings alone exit 0" (Preflight-ExitCode @((Pf "a" "PASS" ""), (Pf "b" "WARNING" ""))) 0
@@ -770,7 +771,9 @@ if ($Action -eq "selftest") {
         @("Workers-Verdict", '"$($_.critical)" -eq "1" -and $_.status -ne "HEALTHY"', '"$($_.critical)" -eq "1" -and $_.status -eq "FAILED"', { (Run-Cases "Workers-Verdict" $T.workers).Count -gt 0 }),
         @("Workers-Verdict", 'if ($w.Count -eq 0) { return Pf $n "FAIL"', 'if ($w.Count -eq 0) { return Pf $n "PASS"', { (Run-Cases "Workers-Verdict" $T.workers).Count -gt 0 }),
         @("Freshness-Verdict", 'if ($age -gt $maxMin)', 'if ($age -gt 999)', { (Run-Cases "Freshness-Verdict" $T.fresh).Count -gt 0 }),
-        @("Freshness-Verdict", 'if (-not $row.last_success) { $stale += "$name never succeeded"; continue }', '', { (Run-Cases "Freshness-Verdict" $T.fresh).Count -gt 0 }),
+        # without the "never succeeded" branch the status stays FAIL (the empty time fails to parse), so this mutation is caught by the reason
+        @("Freshness-Verdict", 'if (-not $row.last_success) { $stale += "$name never succeeded"; continue }', '', { (Freshness-Verdict $T.fresh[2].a[0] $n).detail -notmatch "price_refresh never succeeded" }),
+        @("Freshness-Verdict", 'if ($missing.Count) { return Pf $n "WARNING"', 'if ($missing.Count) { return Pf $n "PASS"', { (Run-Cases "Freshness-Verdict" $T.fresh).Count -gt 0 }),
         @("ActiveHours-Verdict", '-le 23', '-le 99', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
         @("ActiveHours-Verdict", 'if ([int]"$start" -eq [int]"$end")', 'if ($false)', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
         @("ActiveHours-Verdict", '$valid.Count -ne 2', '$valid.Count -lt 1', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
