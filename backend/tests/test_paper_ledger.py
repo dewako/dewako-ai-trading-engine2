@@ -60,10 +60,10 @@ def test_the_engine_records_fees_and_books_pnl_after_fees_to_the_cent():
     assert abs(10_000 + sum(p["realized_pnl"] for p in pos) - ad.cash) < 1e-9, "engine books alone must explain paper cash"
     r = L.ledger(L.connect(path))
     b = r["bots"]["plumbing-test"]
-    assert b["round_trips"] == 2 and b["fills"] == 4 and b["fees_reconstructed"] == 0
+    assert b["round_trips"] == 2 and b["fills"] == 4 and r["fee_sources"] == {"REPORTED": 4}
     assert r["accounting_check"]["result"] == "OK", r["accounting_check"]
     assert abs(b["fees"] - sum(fees)) < 1e-6 and abs(b["net"] - sum(p["realized_pnl"] for p in pos)) < 1e-6
-    assert "every fee is as the engine recorded it" in L.text(r)
+    assert "every fee is as the venue reported it" in L.text(r)
 
 
 def test_a_trade_that_loses_only_its_fees_counts_as_a_loss_for_the_streak():
@@ -97,10 +97,10 @@ def test_rows_from_before_the_fix_are_still_reconciled(tmp_path):
     trade(eng, ad, "s1", Side.SELL, 101.0)
     with db.tx() as c:                                # rewrite the books as the old engine wrote them
         gross = (101.0 * 0.9995 - 100.0 * 1.0005) * 1.0
-        c.execute("UPDATE positions SET realized_pnl=?, fees_included=0", (gross,))
-        c.execute("UPDATE trades SET fee=0")
+        c.execute("UPDATE positions SET realized_pnl=?, fees_included=0, fee_basis='LEGACY', fees_charged=0", (gross,))
+        c.execute("UPDATE trades SET fee=0, fee_source='LEGACY'")      # as migration 14 labels them
     r = L.ledger(L.connect(path))
-    assert r["bots"]["plumbing-test"]["fees_reconstructed"] == 2
+    assert r["fee_sources"] == {"LEGACY": 2}
     assert r["accounting_check"]["result"] == "OK", r["accounting_check"]
     assert "reconstructed" in L.text(r)
 
