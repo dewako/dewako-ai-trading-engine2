@@ -329,6 +329,12 @@ function Readonly-Violations([string]$text, [string]$entry = "Run-Preflight", [s
     }
     return ,$out.ToArray()
 }
+# Worker health and freshness are read from rows the engine stores; a killed engine never marks them STOPPED, so with no running engine
+# (no process or no answer) they describe the past: FAIL instead of whatever they say.
+function Stored-Verdict([bool]$engineUp, $verdict) {
+    if ($engineUp) { return $verdict }
+    return Pf $verdict.check "FAIL" "no running engine: the stored values are not current" "Start the 'Dewako Paper' task in Task Scheduler, then run -Action preflight again."
+}
 function Preflight-ExitCode($results) { if (@($results | Where-Object { $_.status -eq "FAIL" }).Count) { return 1 } else { return 0 } }
 
 # The probes. Each reads only; any error becomes a WARNING or FAIL result, never an exception.
@@ -370,8 +376,9 @@ function Run-Preflight {
         $r.Add((Database-Verdict $out))
         try { $workers = @(($out | ConvertFrom-Json -ErrorAction Stop).workers) } catch { $workers = @() }
     }
-    $r.Add((Workers-Verdict $workers))
-    $r.Add((Freshness-Verdict $workers $nowUtc))
+    $engineUp = ($procs.Count -gt 0) -and ("$code" -ne "0")
+    $r.Add((Stored-Verdict $engineUp (Workers-Verdict $workers)))
+    $r.Add((Stored-Verdict $engineUp (Freshness-Verdict $workers $nowUtc)))
     $pingOk = $true; $pingErr = ""
     try { Invoke-WebRequest "https://api.binance.com/api/v3/ping" -UseBasicParsing -TimeoutSec 10 | Out-Null } catch { $pingOk = $false; $pingErr = $_.Exception.Message }
     $r.Add((Ping-Verdict $pingOk $pingErr))
@@ -712,6 +719,11 @@ if ($Action -eq "selftest") {
     Check-Cases "preflight: database" "Database-Verdict" $T.database
     Check-Cases "preflight: worker health" "Workers-Verdict" $T.workers
     Check-Cases "preflight: market data freshness" "Freshness-Verdict" $T.fresh
+    $T.stored = @(@{ n = "engine down, stored PASS"; a = @($false, (Pf "worker health (database)" "PASS" "x")); e = "FAIL" },
+                  @{ n = "engine up, stored PASS"; a = @($true, (Pf "worker health (database)" "PASS" "x")); e = "PASS" },
+                  @{ n = "engine up, stored WARNING"; a = @($true, (Pf "market data fresh (engine)" "WARNING" "x")); e = "WARNING" })
+    Check-Cases "preflight: stored worker values need a running engine" "Stored-Verdict" $T.stored
+    Check "preflight: stored verdict keeps its check name" (Stored-Verdict $false (Pf "market data fresh (engine)" "PASS" "x")).check "market data fresh (engine)"
     Check "preflight: freshness names a worker that never succeeded" ((Freshness-Verdict $T.fresh[2].a[0] $n).detail -match "price_refresh never succeeded") $true
     Check "preflight: ping wording says reachability only" ((Ping-Verdict $true "").detail -match "reachability only, not market-data freshness") $true
     Check "preflight: active hours wording promises no restart-free time" ((ActiveHours-Verdict 8 17).detail -match "may still restart") $true
@@ -781,6 +793,7 @@ if ($Action -eq "selftest") {
         @("Ping-Verdict", 'if ($ok)', 'if ($true)', { (Run-Cases "Ping-Verdict" $T.ping).Count -gt 0 }),
         @("Battery-Verdict", '$_ -in 1, 4, 5', '$_ -in 4, 5', { (Run-Cases "Battery-Verdict" $T.battery).Count -gt 0 }),
         @("Pause-Verdict", 'if ($left -lt $days)', 'if ($false)', { (Run-Cases "Pause-Verdict" $T.pause).Count -gt 0 }),
+        @("Stored-Verdict", 'if ($engineUp) { return $verdict }', 'return $verdict', { (Run-Cases "Stored-Verdict" $T.stored).Count -gt 0 }),
         @("Preflight-ReportName", '"preflight-{0}-{1}.json"', '"preflight-{0}.json"', { @(1..3 | ForEach-Object { Preflight-ReportName $n } | Select-Object -Unique).Count -lt 3 }),
         @("Write-PreflightReport", '[System.IO.FileMode]::CreateNew', '[System.IO.FileMode]::Create', {
             $d = Join-Path ([System.IO.Path]::GetTempPath()) ("dewako-mut-" + [guid]::NewGuid().ToString("N"))

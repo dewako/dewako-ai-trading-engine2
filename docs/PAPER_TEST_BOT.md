@@ -30,7 +30,7 @@ All from the repo's `scripts\windows` folder; `-Step report` is the default and 
    apply yourself; exit code 1 when a critical check fails. AC power; sleep and hibernate on AC power; Windows Update pause and active hours
    (both ends must be valid hours; active hours only stop automatic restarts inside them); pending restart; engine process; engine readiness
    from the `/health` body (HTTP 200 alone is not healthy: it is also returned for `not_ready`); worker health and market-data freshness from
-   the engine database (read-only: every critical worker HEALTHY; `market_data` and `price_refresh` succeeded within 10 minutes); recent bot
+   the engine database (read-only: every critical worker HEALTHY; `market_data` and `price_refresh` succeeded within 10 minutes; both FAIL when no engine is running, since a killed engine leaves its last values behind); recent bot
    decision; database integrity; Binance endpoint reachability (reachability only, not market-data freshness); disk space. Each run writes a
    new report `paper-state\logs\preflight-<UTC with milliseconds>-<random>.json` and never replaces an earlier one. It changes no setting:
    the selftest proves from the parsed code that `Run-Preflight` and every function it calls run no command that writes, except the report
