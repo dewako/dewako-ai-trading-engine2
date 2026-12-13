@@ -89,6 +89,11 @@ def _valid(o: object, order: dict) -> Optional[str]:
     return None
 
 
+
+def valid_fee(fee: object) -> bool:
+    """A venue's fee total is a real number, finite and >= 0. A bool is not one (Python counts True as 1)."""
+    return isinstance(fee, (int, float)) and not isinstance(fee, bool) and math.isfinite(fee) and fee >= 0
+
 class ExecutionEngine:
     def __init__(self, db: Database, safety: SafetyController, adapters: dict[str, ExchangeAdapter], *,
                  audit: Optional[AuditLog] = None, risk_state: Optional[RiskStateStore] = None,
@@ -504,11 +509,11 @@ class ExecutionEngine:
             # this update: with new quantity it goes on the new trade row, without it (a late or corrected fee) onto the order's last
             # trade. A repeated response books nothing; a total below what is booked is never "un-booked", only audited.
             fee, fee_source, late_fee = 0.0, "NOT_REPORTED", 0.0
-            if res.fee is not None and (not math.isfinite(res.fee) or res.fee < 0):
-                # a negative, NaN or infinite total is not a fee: the fill is booked, the fee is not, and it is audited
+            if res.fee is not None and not valid_fee(res.fee):
+                # a negative, NaN, infinite or non-numeric total (a bool included) is not a fee: the fill is booked, the fee is not, and it is audited
                 fee_source = "INVALID_REPORT"
                 self.audit.record("FEE_REPORT_INVALID", "WARNING", cid, resource=f"order:{order_id}",
-                                  metadata={"reported_total": str(res.fee)}, conn=c)
+                                  metadata={"reported_total": repr(res.fee)}, conn=c)
             elif res.fee is not None:
                 fee_source = "REPORTED"
                 booked = c.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE order_id=?", (order_id,)).fetchone()[0]
@@ -517,7 +522,7 @@ class ExecutionEngine:
                     self.audit.record("FEE_REPORT_DECREASED", "WARNING", cid, resource=f"order:{order_id}",
                                       metadata={"reported_total": res.fee, "booked": booked}, conn=c)
                 elif delta > 0:
-                    fee = max(unbooked, 0.0)
+                    fee = unbooked if unbooked > 0 else 0.0     # not max(): max(-0.0, 0.0) is -0.0
                 elif unbooked > 1e-9:
                     late_fee = unbooked
             if delta > 0 and res.price:

@@ -370,7 +370,8 @@ ALTER TABLE positions ADD COLUMN fees_included INTEGER NOT NULL DEFAULT 0;
     # trades.fee_source: REPORTED (the venue reported it; 0 is a real zero), NOT_REPORTED (the venue gave none; booked as 0),
     #   INVALID_REPORT (the venue reported a negative, NaN or infinite total; booked as 0), LEGACY (fee 0 written before migration 13
     #   although a paper wallet was charged), ZERO_UNVERIFIED (fee 0 written after migration 13 was applied, on any position: a reported
-    #   zero and a missing report were stored alike). "Before migration 13" is decided by schema_version.applied_at of version 13.
+    #   zero and a missing report were stored alike). "Before migration 13" is decided by schema_version.applied_at of version 13, compared
+    #   as a point in time on each database (MIGRATION_EXTRA[14], LEGACY_BEFORE_13_SQLITE).
     # positions.fees_charged: fees already inside realized_pnl. positions.fee_basis: NET (opened after migration 13), LEGACY (before),
     #   ADOPTED (LEGACY whose paper entry fee was reconstructed at its first fill after this migration).
     (14, "fee_provenance", """
@@ -380,7 +381,6 @@ ALTER TABLE positions ADD COLUMN fee_basis TEXT NOT NULL DEFAULT 'NET';
 UPDATE positions SET fee_basis = CASE WHEN fees_included = 1 THEN 'NET' ELSE 'LEGACY' END;
 UPDATE trades SET fee_source = CASE WHEN fee > 0 THEN 'REPORTED'
                                     WHEN position_id IN (SELECT id FROM positions WHERE fee_basis = 'NET') THEN 'ZERO_UNVERIFIED'
-                                    WHEN created_at >= (SELECT applied_at FROM schema_version WHERE version = 13) THEN 'ZERO_UNVERIFIED'
                                     ELSE 'LEGACY' END;
 UPDATE positions SET fees_charged = COALESCE((SELECT SUM(t.fee) FROM trades t WHERE t.position_id = positions.id), 0) - entry_fees
  WHERE fee_basis = 'NET';
@@ -389,7 +389,22 @@ UPDATE positions SET fees_charged = COALESCE((SELECT SUM(t.fee) FROM trades t WH
 
 # Statements that differ by dialect (triggers/functions contain semicolons and cannot be translated). They run inside the same
 # transaction as the migration. audit_log becomes append-only at the database level.
+# A fee-0 trade written at or after migration 13 was applied is not LEGACY. SQLite stores both times as text: julianday() orders them as
+# points in time whatever their ISO form (offset, Z, space, with or without fractions) but only to the millisecond, so within the same
+# millisecond the exact text comparison decides (both from now_iso: UTC, same form). A value julianday() cannot read gives NULL: the trade
+# stays LEGACY, the conservative side (the ledger then reconstructs a fee for it). PostgreSQL stores both as TIMESTAMPTZ (microseconds).
+MIGRATION_13_APPLIED = "(SELECT applied_at FROM schema_version WHERE version = 13)"
+AFTER_13_SQLITE = (f"(julianday({{col}}) > julianday({MIGRATION_13_APPLIED}) OR "
+                   f"(julianday({{col}}) = julianday({MIGRATION_13_APPLIED}) AND {{col}} >= {MIGRATION_13_APPLIED}))")
+AFTER_13_POSTGRES = f"({{col}} >= {MIGRATION_13_APPLIED})"
+
 MIGRATION_EXTRA: dict[int, dict[str, list[str]]] = {
+    14: {
+        "sqlite": ["UPDATE trades SET fee_source = 'ZERO_UNVERIFIED' WHERE fee_source = 'LEGACY' AND "
+                   + AFTER_13_SQLITE.format(col="created_at")],
+        "postgres": ["UPDATE trades SET fee_source = 'ZERO_UNVERIFIED' WHERE fee_source = 'LEGACY' AND "
+                     + AFTER_13_POSTGRES.format(col="created_at")],
+    },
     11: {    # a run record is evidence: it can be added to, never edited or removed
         "sqlite": [
             "CREATE TRIGGER backtest_runs_no_update BEFORE UPDATE ON backtest_runs BEGIN SELECT RAISE(ABORT, 'backtest_runs is append-only'); END",

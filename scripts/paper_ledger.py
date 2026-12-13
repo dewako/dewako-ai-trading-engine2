@@ -40,6 +40,13 @@ def _has_column(c, table: str, col: str) -> bool:
     return any(r[1] == col for r in c.execute(f"PRAGMA table_info({table})"))
 
 
+# A fee-0 trade written at or after migration 13 was applied is not LEGACY: the same rule as migration 14 on SQLite
+# (dewako.persistence.migrations.AFTER_13_SQLITE; a test keeps the two identical). This script imports nothing from the engine.
+_APPLIED_13 = "(SELECT applied_at FROM schema_version WHERE version = 13)"
+AFTER_13_SQLITE = (f"(julianday({{col}}) > julianday({_APPLIED_13}) OR "
+                   f"(julianday({{col}}) = julianday({_APPLIED_13}) AND {{col}} >= {_APPLIED_13}))")
+
+
 def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: float = FEE_RATE, environment: str = "PAPER") -> dict:
     """Per bot and per position. A trade's fee is the recorded one, whatever its amount (a recorded 0 is a real 0), except a trade
     whose fee_source is LEGACY (written before migration 13 with fee 0 although the paper wallet was charged): only that one gets a
@@ -54,7 +61,7 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
         src = "t.fee_source"
     elif has13:
         src = ("CASE WHEN t.fee > 0 THEN 'REPORTED' WHEN (SELECT fees_included FROM positions WHERE id=t.position_id) = 1 "
-               "THEN 'ZERO_UNVERIFIED' WHEN t.created_at >= (SELECT applied_at FROM schema_version WHERE version = 13) "
+               "THEN 'ZERO_UNVERIFIED' WHEN " + AFTER_13_SQLITE.format(col="t.created_at") + " "
                "THEN 'ZERO_UNVERIFIED' ELSE 'LEGACY' END")
     else:
         src = "CASE WHEN t.fee > 0 THEN 'REPORTED' ELSE 'LEGACY' END"
@@ -107,14 +114,26 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
     notes = []
     if sources.get("LEGACY"):
         notes.append(f"{sources['LEGACY']} trade(s) from before migration 13: fee reconstructed at {fee_rate:.4f} per side")
-    if sources.get("NOT_REPORTED"):
-        notes.append(f"{sources['NOT_REPORTED']} trade(s) whose venue reported no fee: booked as 0, real fee unknown")
-    if sources.get("INVALID_REPORT"):
-        notes.append(f"{sources['INVALID_REPORT']} trade(s) whose venue reported a negative, NaN or infinite fee: booked as 0, real fee unknown")
+    for src_name, what in (("NOT_REPORTED", "reported no fee"), ("INVALID_REPORT", "reported a negative, NaN, infinite or non-numeric fee")):
+        if sources.get(src_name):
+            notes.append(f"{sources[src_name]} trade(s) whose venue {what}: booked as 0" + _covered(c, src_name, environment, has14))
     if sources.get("ZERO_UNVERIFIED"):
         notes.append(f"{sources['ZERO_UNVERIFIED']} trade(s) with fee 0 recorded after migration 13 and before 14: a reported zero or a missing report")
     note = "; ".join(notes) or "every fee is as the venue reported it"
     return dict(bots=per, loss_streaks=streaks, account=account, accounting_check=check, counts=counts, fee_sources=sources, fee_gap=note)
+
+
+def _covered(c: sqlite3.Connection, src_name: str, environment: str, has14: bool) -> str:
+    """The venue reports an order's cumulative fee: a later valid report for the same order books what was not booked, on a later fill.
+    Such a trade's fee is then known (it is inside the order's total); only the others are really unknown."""
+    if not has14:
+        return ", real fee unknown"
+    known = c.execute("SELECT COUNT(*) FROM trades t WHERE t.environment=? AND t.fee_source=? AND EXISTS (SELECT 1 FROM trades u "
+                      "WHERE u.order_id=t.order_id AND u.id>t.id AND u.fee_source='REPORTED')", (environment, src_name)).fetchone()[0]
+    total = c.execute("SELECT COUNT(*) FROM trades WHERE environment=? AND fee_source=?", (environment, src_name)).fetchone()[0]
+    if known == 0:
+        return ", real fee unknown"
+    return f"; {known} of them inside a later valid total of the same order, booked on a later fill; {total - known} real fee unknown"
 
 
 def _rows(c, q):

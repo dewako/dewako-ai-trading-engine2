@@ -109,7 +109,7 @@ class PositionStore:
     @staticmethod
     def _check_fee(fee: float) -> None:
         """The engine filters venue reports (INVALID_REPORT); this stops a programming error from writing one into the books."""
-        if not isinstance(fee, (int, float)) or not math.isfinite(fee) or fee < 0:
+        if isinstance(fee, bool) or not isinstance(fee, (int, float)) or not math.isfinite(fee) or fee < 0:
             raise ValueError(f"a fee must be a finite number >= 0, got {fee!r}")
 
     def _adopt_legacy(self, c: Any, row: Any, legacy_fee_rate: Optional[float], correlation_id: str) -> Any:
