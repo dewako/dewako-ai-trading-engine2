@@ -65,6 +65,7 @@ does not authorise live trading, which stays LOCKED.
    instants on both databases (tested to the microsecond, across UTC offsets, `Z` and space forms). Both times come from the engine's own
    clock on the same machine; if that clock was moved back across the upgrade, a row could fall on the wrong side. On the paper venue
    (fee rate 0.1%) a fee 0 written after migration 13 does not occur, so this matters only for a zero-fee venue.
+6. The ledger report reads the latest `paper_accounts` row as the one shared paper wallet.
 7. A fee report that arrives after an order is FILLED is never read: the engine does not reconcile a FILLED order again. Fees must come
    with the fills (the paper venue's do). This predates the accounting review.
 8. **Boolean fees (owner decision, 14 Dec 2026: reject in the order model).** `Order.fee` refuses `true` and `false` before pydantic's
