@@ -232,7 +232,7 @@ def test_migration_14_labels_existing_rows_and_changes_no_recorded_amount():
     before = (c.execute("SELECT id, realized_pnl, entry_fees, quantity FROM positions ORDER BY id").fetchall(),
               c.execute("SELECT id, fee, quantity, price FROM trades ORDER BY id").fetchall())
     c.close()
-    assert Database(path).migrate() == [] or True     # opening migrates 14
+    Database(path)                               # opening it applies migration 14 (checked below by the schema version)
     c = sqlite3.connect(path)
     assert (c.execute("SELECT id, realized_pnl, entry_fees, quantity FROM positions ORDER BY id").fetchall(),
             c.execute("SELECT id, fee, quantity, price FROM trades ORDER BY id").fetchall()) == before
@@ -261,8 +261,9 @@ class FeeLive(FakeLive):
         return o.model_copy(update={"fee": self.fee_of(o)})
 
 
-def live(fee_of, mode="partial"):
-    db, _ = tmp_db()
+def live(fee_of, mode="partial", sqlite=False):
+    """sqlite=True: always a SQLite file, also in the PostgreSQL CI jobs (for the ledger report, which reads the laptop's SQLite file)."""
+    db = Database(os.path.join(tempfile.mkdtemp(), "live.db")) if sqlite else tmp_db()[0]
     RiskStateStore(db).init_scope("LIVE", 100_000.0)
     ad = FeeLive(mode, fee_of)
     eng, safety = engine_for(db, ad)
@@ -346,8 +347,8 @@ def test_missing_fee_then_reported_total_books_the_whole_total_on_the_next_fill(
 
 
 def test_ledger_names_unreported_fees_instead_of_inventing_them():
-    db, ad, eng = live(lambda o: None, mode="ok")
+    db, ad, eng = live(lambda o: None, mode="ok", sqlite=True)
     run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
-    r = L.ledger(L.connect(db.path), environment="LIVE") if not db.is_pg else None
-    if r is not None:
-        assert r["fee_sources"] == {"NOT_REPORTED": 1} and "reported no fee" in r["fee_gap"]
+    assert not db.is_pg
+    r = L.ledger(L.connect(db.path), environment="LIVE")
+    assert r["fee_sources"] == {"NOT_REPORTED": 1} and "reported no fee" in r["fee_gap"]
