@@ -54,6 +54,7 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
         src = "t.fee_source"
     elif has13:
         src = ("CASE WHEN t.fee > 0 THEN 'REPORTED' WHEN (SELECT fees_included FROM positions WHERE id=t.position_id) = 1 "
+               "THEN 'ZERO_UNVERIFIED' WHEN t.created_at >= (SELECT applied_at FROM schema_version WHERE version = 13) "
                "THEN 'ZERO_UNVERIFIED' ELSE 'LEGACY' END")
     else:
         src = "CASE WHEN t.fee > 0 THEN 'REPORTED' ELSE 'LEGACY' END"
@@ -108,8 +109,10 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
         notes.append(f"{sources['LEGACY']} trade(s) from before migration 13: fee reconstructed at {fee_rate:.4f} per side")
     if sources.get("NOT_REPORTED"):
         notes.append(f"{sources['NOT_REPORTED']} trade(s) whose venue reported no fee: booked as 0, real fee unknown")
+    if sources.get("INVALID_REPORT"):
+        notes.append(f"{sources['INVALID_REPORT']} trade(s) whose venue reported a negative, NaN or infinite fee: booked as 0, real fee unknown")
     if sources.get("ZERO_UNVERIFIED"):
-        notes.append(f"{sources['ZERO_UNVERIFIED']} trade(s) with fee 0 from before migration 14: a reported zero or a missing report")
+        notes.append(f"{sources['ZERO_UNVERIFIED']} trade(s) with fee 0 recorded after migration 13 and before 14: a reported zero or a missing report")
     note = "; ".join(notes) or "every fee is as the venue reported it"
     return dict(bots=per, loss_streaks=streaks, account=account, accounting_check=check, counts=counts, fee_sources=sources, fee_gap=note)
 

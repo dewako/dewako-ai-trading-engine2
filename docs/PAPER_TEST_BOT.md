@@ -59,9 +59,14 @@ side, so a trade that won before fees but lost after them reset the loss streak.
   only what is not booked yet: a new fill gets it on its trade row, an update without new quantity (a late or corrected fee) adds it to
   the order's last trade (`FEE_ADJUSTED` in the audit log), a repeated response books nothing, and a total below what is booked is never
   un-booked (`FEE_REPORT_DECREASED`).
+- A reported total that is negative, NaN or infinite is not a fee: the fill is booked, its fee is booked as 0 with `INVALID_REPORT`, and
+  the audit log records `FEE_REPORT_INVALID` with the value received. An explicit 0 is a real 0 (`REPORTED`). The position store refuses a
+  fee that is not a finite number of at least 0, so a programming error cannot write one.
 - `trades.fee_source` (migration 14) says what a fee is: `REPORTED` (a 0 is a real 0), `NOT_REPORTED` (booked as 0, real fee unknown),
-  `LEGACY` (written before migration 13: 0 although the paper wallet was charged), `ZERO_UNVERIFIED` (a 0 written between migrations 13
-  and 14, when a reported zero and a missing report were stored alike).
+  `INVALID_REPORT` (see above), `LEGACY` (fee 0 written before migration 13 although the paper wallet was charged), `ZERO_UNVERIFIED`
+  (fee 0 written after migration 13 and before 14, when a reported zero and a missing report were stored alike, on any position, including
+  one opened before migration 13). "Before migration 13" means a trade `created_at` earlier than the `applied_at` of version 13 in
+  `schema_version`.
 - A position keeps its pending entry fees (`entry_fees`) and charges them, with each exit fee, to realised P&L as it is reduced;
   `fees_charged` says how much of its fees are inside `realized_pnl`, and `fee_basis` says how its books started: `NET` (opened after
   migration 13), `LEGACY` (before), `ADOPTED` (a LEGACY paper position whose pre-migration entry fee was reconstructed at the paper

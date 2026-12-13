@@ -55,10 +55,15 @@ does not authorise live trading, which stays LOCKED.
    without the owner's approval.
 2. A fee reported after its fill is booked once and lowers realised P&L and daily realised P&L, but the loss streak, already decided for that
    trade, is not re-decided.
-3. A venue that reports no fee books 0 (`NOT_REPORTED`); no live adapter exists, and one must report fees before it is used.
+3. A venue that reports no fee books 0 (`NOT_REPORTED`), and one that reports a negative, NaN or infinite total books 0
+   (`INVALID_REPORT`, audited as `FEE_REPORT_INVALID`); in both the real fee is unknown. No live adapter exists, and one must report valid
+   fees before it is used.
 4. A LEGACY position on a non-paper venue cannot be adopted (no known rate): its fees recorded after migration 14 are charged, its
    pre-migration entry fee is not.
 5. `ZERO_UNVERIFIED` rows (fee 0 written between migrations 13 and 14) cannot be told apart; they are kept as recorded, never reconstructed.
+   Migration 14 separates them from `LEGACY` rows by time: a trade `created_at` at or after the `applied_at` of migration 13. Both come
+   from the engine's own clock on the same machine; if that clock was moved back across the upgrade, a row could fall on the wrong side.
+   On the paper venue (fee rate 0.1%) a fee 0 written after migration 13 does not occur, so this matters only for a zero-fee venue.
 6. The ledger report reads the latest `paper_accounts` row as the one shared paper wallet.
 
 ## Phase 5 acceptance
