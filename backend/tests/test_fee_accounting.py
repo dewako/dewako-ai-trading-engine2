@@ -4,6 +4,7 @@ Every scenario runs through the real Execution Engine (paper exchange, or the sc
 the books against cash where the venue is paper:   paper cash == 10,000 + sum(net result of closed positions)   to the cent.
 """
 import importlib.util
+import json
 import math
 import os
 import re
@@ -13,7 +14,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from dewako.core.types import OrderStatus, Side
+from pydantic import ValidationError
+
+from dewako.core.types import Order, OrderStatus, Side
 from dewako.execution.positions import PositionStore
 from dewako.execution.state_machine import OrderState as S
 from dewako.paper_trading.paper_exchange import PaperAdapter
@@ -758,3 +761,56 @@ def test_ledger_net_does_not_invent_a_fee_for_an_invalid_report():
     r = L.ledger(L.connect(db.path), environment="LIVE")
     assert r["fee_sources"] == {"INVALID_REPORT": 1, "REPORTED": 1}
     assert abs(r["bots"]["bot"]["net"] - p["realized_pnl"]) < 1e-12 and abs(r["bots"]["bot"]["fees"] - 0.1) < 1e-12
+
+
+# ------------------------------------------------------------------------------------------------ Order.fee: booleans (owner decision, 14 Dec)
+_ORDER = dict(exchange_order_id="x", client_order_id="c", symbol="ETH/USDT", side="BUY", type="MARKET", quantity=1.0, status="FILLED")
+
+
+@pytest.mark.parametrize("v", [True, False])
+def test_the_order_model_rejects_a_boolean_fee_before_numeric_conversion(v):
+    with pytest.raises(ValidationError) as e:
+        Order(**_ORDER, fee=v)
+    (err,) = e.value.errors()
+    assert err["loc"] == ("fee",) and "not a boolean" in err["msg"] and err["input"] is v
+    with pytest.raises(ValidationError, match="not a boolean"):                       # the same from a venue's JSON
+        Order.model_validate_json(json.dumps({**_ORDER, "fee": v}))
+
+
+@pytest.mark.parametrize("v, want", [(0, 0.0), (0.0, 0.0), ("0", 0.0), (0.1, 0.1), ("0.25", 0.25), (3, 3.0), (None, None)])
+def test_the_order_model_still_accepts_numeric_fees_and_null(v, want):
+    assert Order(**_ORDER, fee=v).fee == want
+    assert Order.model_validate_json(json.dumps({**_ORDER, "fee": v})).fee == want
+
+
+@pytest.mark.parametrize("v", [float("nan"), float("inf"), -0.1])
+def test_numeric_but_invalid_fees_pass_the_model_and_are_left_to_the_engine(v):
+    """Kept on purpose: the engine books these as INVALID_REPORT and audits them (tested above), with the fill."""
+    f = Order(**_ORDER, fee=v).fee
+    assert f == v or (f != f and v != v)
+
+
+class BoolFeeVenue(FeeLive):
+    """A venue whose response carries a boolean fee, parsed the real way (model validation, not model_copy)."""
+    def _order(self, req, status=OrderStatus.FILLED, filled=None):
+        o = super()._order(req, status, filled)
+        return Order.model_validate({**o.model_dump(), "fee": True})
+
+
+@pytest.mark.parametrize("mode", ["ok", "partial"])
+def test_a_boolean_fee_from_a_venue_books_nothing_and_blocks_trading(mode):
+    db = tmp_db()[0]
+    RiskStateStore(db).init_scope("LIVE", 100_000.0)
+    ad = BoolFeeVenue(mode, lambda o: 0.1)
+    eng, safety = engine_for(db, ad)
+    eng.exchange_ids["fake"] = make_live_ready(db, safety)
+    r = run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    assert r.outcome == "FAILED"
+    with db.read() as c:
+        assert c.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 0
+        why = c.execute("SELECT metadata FROM audit_log WHERE action='ORDER_UNKNOWN'").fetchone()[0]
+    assert "fee must be a number or null, not a boolean" in str(why)                  # the reason is in the audit log
+    assert audits(db, "RECONCILIATION_FAILED") == 1
+    r2 = run(eng.execute(decision("next", qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    assert r2.outcome == "BLOCKED"                                                      # until a human reconciles the order
