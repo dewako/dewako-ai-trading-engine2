@@ -67,11 +67,12 @@ does not authorise live trading, which stays LOCKED.
    (fee rate 0.1%) a fee 0 written after migration 13 does not occur, so this matters only for a zero-fee venue.
 7. A fee report that arrives after an order is FILLED is never read: the engine does not reconcile a FILLED order again. Fees must come
    with the fills (the paper venue's do). This predates the accounting review.
-8. **Open (owner decision):** the order model (`Order.fee`, pydantic) turns a reported `true` into 1.0 before the engine sees it, so a
-   venue sending a boolean would have 1.0 booked as its fee. The engine and the position store reject a bool they receive, but cannot
-   see this one. Rejecting it in the model would make such an order fail to parse instead (no audit entry); not changed without approval.
-   No adapter that could send one exists today (paper computes its fee as a number).
-6. The ledger report reads the latest `paper_accounts` row as the one shared paper wallet.
+8. **Boolean fees (owner decision, 14 Dec 2026: reject in the order model).** `Order.fee` refuses `true` and `false` before pydantic's
+   numeric conversion (which would have made them 1.0 and 0.0): a clear validation error naming the field. A venue response carrying one
+   therefore fails to parse: nothing is booked (no trade, fee or position), the error text is kept in the `ORDER_UNKNOWN` audit entry,
+   reconciliation fails and trading is blocked until a human reconciles the order. If the venue had in fact filled it, that fill is
+   not in the books until then: the cost of refusing to guess. Numbers, numeric strings, 0 and null are accepted as before; negative,
+   NaN and infinite totals still reach the engine, which books the fill with fee 0 (`INVALID_REPORT`) and audits them.
 
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
