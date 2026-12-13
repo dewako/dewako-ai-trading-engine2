@@ -185,6 +185,109 @@ def test_legacy_position_partially_closed_before_the_migration_keeps_history_and
     reconciled(path, ad)
 
 
+def _adoptions(path):
+    return rows(path, "SELECT price FROM position_events WHERE event_type='FEE_BASIS_ADOPTED'")
+
+
+def _last_trade(path):
+    return one(path, "SELECT MAX(id) AS m FROM trades")["m"]
+
+
+def _entry_fees_charged(path, history_until):
+    """Entry fees charged against realised P&L by the fills after `history_until` (a trade id): fees_charged minus their exit fees."""
+    p = one(path, "SELECT fees_charged FROM positions")
+    exit_fees = sum(t["fee"] for t in rows(path, "SELECT fee FROM trades WHERE side='SELL' AND id > ?", history_until))
+    return p["fees_charged"] - exit_fees
+
+
+def test_adoption_after_legacy_partial_exits_charges_only_the_remaining_share_once():
+    """Case 2 of the owner's 14 Dec review: entry fees of quantity already sold before migration 13 are never charged again, however
+    many fills follow the adoption."""
+    db, path, ad, eng = paper()
+    trade(eng, ad, "b1", Side.BUY, 100.0, qty=3.0)
+    trade(eng, ad, "s1", Side.SELL, 101.0, qty=1.0)
+    trade(eng, ad, "s2", Side.SELL, 102.0, qty=1.0)
+    buy = one(path, "SELECT price FROM trades WHERE side='BUY'")["price"]
+    sold_gross = sum((t["price"] - buy) * t["quantity"] for t in rows(path, "SELECT price, quantity FROM trades WHERE side='SELL'"))
+    as_pre_migration_13(db)                      # two legacy partial exits; 1 of 3 units still open
+    with db.tx() as c:                           # the old engine had booked the closed units' gross result
+        c.execute("UPDATE positions SET realized_pnl=?", (sold_gross,))
+    history = _last_trade(path)
+    legacy_entry_fee = 3 * buy * 0.001
+    trade(eng, ad, "b2", Side.BUY, 104.0, qty=1.0)                      # the adoption happens on this add
+    (ev,) = _adoptions(path)
+    assert abs(ev["price"] - legacy_entry_fee / 3) < 1e-12, "only the open unit's share of the legacy entry fee is adopted"
+    add_fee = one(path, "SELECT fee FROM trades WHERE id=?", history + 1)["fee"]
+    assert abs(one(path, "SELECT entry_fees FROM positions")["entry_fees"] - (legacy_entry_fee / 3 + add_fee)) < 1e-12
+    pending = legacy_entry_fee / 3 + add_fee                             # entry fees of the 2 units open after the add
+    for sid, price, qty, left in (("s3", 105.0, 0.5, 1.5), ("s4", 99.0, 0.5, 1.0), ("s5", 103.0, 1.0, 0.0)):
+        trade(eng, ad, sid, Side.SELL, price, qty=qty)
+        assert len(_adoptions(path)) == 1, f"adopted again on {sid}"
+        assert abs(_entry_fees_charged(path, history) - pending * (2 - left) / 2) < 1e-9, f"{sid} charges its own share only"
+    p = one(path, "SELECT * FROM positions")
+    assert p["status"] == "CLOSED" and p["fee_basis"] == "ADOPTED" and abs(p["entry_fees"]) < 1e-12
+    assert abs(_entry_fees_charged(path, history) - (legacy_entry_fee / 3 + add_fee)) < 1e-9, "no entry fee is charged twice or left out"
+    r = reconciled(path, ad)
+    assert r["fee_sources"] == {"LEGACY": 3, "REPORTED": 4}
+
+
+def test_legacy_partial_exit_between_migrations_13_and_14_is_not_charged_again():
+    """Case 2, second form: the migration-13 engine on main closed part of a legacy position gross (no entry share, exit fee only on the
+    trade). Adoption after migration 14 must charge the open quantity's share of the legacy entry fee and nothing for the part sold."""
+    db, path, ad, eng = paper()
+    trade(eng, ad, "b1", Side.BUY, 100.0, qty=2.0)
+    as_pre_migration_13(db)
+    buy = one(path, "SELECT price FROM trades WHERE side='BUY'")["price"]
+    trade(eng, ad, "s1", Side.SELL, 101.0, qty=0.5)
+    with db.tx() as c:                           # rewrite this exit to what main's engine wrote for a legacy position (positions.py on
+        s = c.execute("SELECT price FROM trades WHERE side='SELL'").fetchone()[0]          # main: gross P&L, entry_fees untouched)
+        c.execute("UPDATE positions SET realized_pnl=?, entry_fees=0, fees_charged=0, fees_included=0, fee_basis='LEGACY'",
+                  ((s - buy) * 0.5,))
+        c.execute("DELETE FROM position_events WHERE event_type='FEE_BASIS_ADOPTED'")
+        assert c.execute("SELECT fee_source FROM trades WHERE side='SELL'").fetchone()[0] == "REPORTED"   # as migration 14 labels it
+    assert _adoptions(path) == []
+    history = _last_trade(path)              # the exit between the migrations is history: main's engine charged nothing for it
+    legacy_entry_fee = 2 * buy * 0.001
+    trade(eng, ad, "s2", Side.SELL, 103.0, qty=0.5)                      # adoption happens here
+    (ev,) = _adoptions(path)
+    assert abs(ev["price"] - legacy_entry_fee * 1.5 / 2) < 1e-12, "the quarter sold between the migrations is not charged again"
+    trade(eng, ad, "b2", Side.BUY, 98.0, qty=1.0)
+    add_fee = one(path, "SELECT fee FROM trades WHERE side='BUY' ORDER BY id DESC LIMIT 1")["fee"]
+    trade(eng, ad, "s3", Side.SELL, 99.0, qty=2.0)
+    p = one(path, "SELECT * FROM positions")
+    assert p["status"] == "CLOSED" and len(_adoptions(path)) == 1 and abs(p["entry_fees"]) < 1e-12
+    assert abs(_entry_fees_charged(path, history) - (legacy_entry_fee * 1.5 / 2 + add_fee)) < 1e-9
+    r = reconciled(path, ad)
+    assert r["fee_sources"] == {"LEGACY": 1, "REPORTED": 4}
+
+
+def test_an_add_between_migrations_13_and_14_is_not_adopted_as_legacy():
+    """Case 2, third form: main's engine added a legacy position's later entry fee to entry_fees (positions.py on main: an add does
+    entry_fees+=fee whatever fees_included says; an exit is gross and leaves entry_fees alone). Adoption counts only the LEGACY entries;
+    the add's fee is already in entry_fees and must not be charged a second time."""
+    db, path, ad, eng = paper()
+    trade(eng, ad, "b1", Side.BUY, 100.0, qty=2.0)
+    trade(eng, ad, "b2", Side.BUY, 104.0, qty=1.0)
+    trade(eng, ad, "s1", Side.SELL, 101.0, qty=1.0)
+    t = rows(path, "SELECT id, side, quantity, price, fee FROM trades ORDER BY id")
+    avg = (t[0]["quantity"] * t[0]["price"] + t[1]["quantity"] * t[1]["price"]) / 3
+    with db.tx() as c:                           # the books as main's engine left them: b1 before migration 13, b2 and s1 after it
+        c.execute("UPDATE trades SET fee=0, fee_source='LEGACY' WHERE id=?", (t[0]["id"],))
+        c.execute("UPDATE positions SET realized_pnl=?, entry_fees=?, fees_charged=0, fees_included=0, fee_basis='LEGACY'",
+                  ((t[2]["price"] - avg) * 1.0, t[1]["fee"]))
+    history = _last_trade(path)
+    legacy_entry_fee = t[0]["quantity"] * t[0]["price"] * 0.001
+    trade(eng, ad, "s2", Side.SELL, 102.0, qty=1.0)                      # adoption happens here, with 2 of 3 entry units open
+    (ev,) = _adoptions(path)
+    assert abs(ev["price"] - legacy_entry_fee * 2 / 3) < 1e-12, "the add bought after migration 13 is not legacy"
+    trade(eng, ad, "s3", Side.SELL, 99.0, qty=1.0)
+    p = one(path, "SELECT * FROM positions")
+    assert p["status"] == "CLOSED" and len(_adoptions(path)) == 1 and abs(p["entry_fees"]) < 1e-12
+    assert abs(_entry_fees_charged(path, history) - (legacy_entry_fee * 2 / 3 + t[1]["fee"])) < 1e-9, "the add's fee is charged once"
+    r = reconciled(path, ad)
+    assert r["fee_sources"] == {"LEGACY": 1, "REPORTED": 4}
+
+
 def test_legacy_position_without_a_paper_rate_stays_legacy_and_charges_its_new_fees():
     db, _ = tmp_db()
     ps = PositionStore(db)
@@ -211,27 +314,34 @@ def _db_at(version, path):
 def test_migration_14_labels_existing_rows_and_changes_no_recorded_amount():
     path = os.path.join(tempfile.mkdtemp(), "m.db")
     _db_at(13, path)
-    c = sqlite3.connect(path)                    # raw writes as the migration-13 engine left them (foreign keys off on a raw connection)
-    ts = now_iso()
+    c = sqlite3.connect(path)                    # raw writes as the engines left them (foreign keys off on a raw connection)
+    new = now_iso()                              # after migration 13 was applied
+    old = "2026-11-01T00:00:00+00:00"            # before it
+    assert old < c.execute("SELECT applied_at FROM schema_version WHERE version=13").fetchone()[0] <= new
     pos = [  # id, status, quantity, realized, entry_fees, fees_included
         (1, "CLOSED", 0.0, 0.8, 0.0, 0),         # closed before 13: legacy
         (2, "CLOSED", 0.0, 0.6, 0.0, 1),         # closed after 13: NET, fees 0.1 + 0.1 charged
         (3, "OPEN", 1.0, 0.0, 0.1, 1),           # open after 13: NET, entry fee pending
         (4, "CLOSED", 0.0, 0.7, 0.0, 1),         # NET with a fee-0 fill
         (5, "OPEN", 1.0, 0.9, 0.0, 0),           # legacy, partly closed after 13 with a reported exit fee
+        (6, "CLOSED", 0.0, 0.5, 0.0, 0),         # legacy, closed after 13 by a fill recorded with fee 0 (zero-fee or unreported)
     ]
     for pid, st, q, rp, ef, fi in pos:
         c.execute("INSERT INTO positions(id,bot_id,exchange,environment,symbol,side,quantity,average_price,status,realized_pnl,entry_fees,"
-                  "fees_included,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (pid, "b", "paper", "PAPER", f"S{pid}", "BUY", q, 100.0, st, rp, ef, fi, ts))
-    trades = [(1, "BUY", 0.0), (1, "SELL", 0.0), (2, "BUY", 0.1), (2, "SELL", 0.1), (3, "BUY", 0.1), (4, "BUY", 0.1), (4, "SELL", 0.0),
-              (5, "BUY", 0.0), (5, "SELL", 0.1)]
-    for i, (pid, side, fee) in enumerate(trades):
+                  "fees_included,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (pid, "b", "paper", "PAPER", f"S{pid}", "BUY", q, 100.0, st, rp, ef, fi, new))
+    trades = [(1, "BUY", 0.0, old), (1, "SELL", 0.0, old), (2, "BUY", 0.1, new), (2, "SELL", 0.1, new), (3, "BUY", 0.1, new),
+              (4, "BUY", 0.1, new), (4, "SELL", 0.0, new), (5, "BUY", 0.0, old), (5, "SELL", 0.1, new), (6, "BUY", 0.0, old), (6, "SELL", 0.0, new)]
+    for i, (pid, side, fee, when) in enumerate(trades):
         c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,exchange_trade_id,correlation_id,created_at,position_id) "
-                  "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (i + 1, "PAPER", f"S{pid}", side, 1.0, 100.0, fee, f"x{i}", "c", ts, pid))
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (i + 1, "PAPER", f"S{pid}", side, 1.0, 100.0, fee, f"x{i}", "c", when, pid))
     c.commit()
     before = (c.execute("SELECT id, realized_pnl, entry_fees, quantity FROM positions ORDER BY id").fetchall(),
               c.execute("SELECT id, fee, quantity, price FROM trades ORDER BY id").fetchall())
     c.close()
+    expected_sources = {"LEGACY": 4, "REPORTED": 5, "ZERO_UNVERIFIED": 2}
+    expected_net = (0.8 - 0.2) + 0.6 + 0.7 + (0.5 - 0.1)       # position 6: only its pre-13 entry fee is reconstructed
+    pre = L.ledger(L.connect(path))                             # the ledger on the migration-13 database (its fallback rule)
+    assert pre["fee_sources"] == expected_sources and abs(pre["bots"]["b"]["net"] - expected_net) < 1e-9
     Database(path)                               # opening it applies migration 14 (checked below by the schema version)
     c = sqlite3.connect(path)
     assert (c.execute("SELECT id, realized_pnl, entry_fees, quantity FROM positions ORDER BY id").fetchall(),
@@ -240,13 +350,34 @@ def test_migration_14_labels_existing_rows_and_changes_no_recorded_amount():
     basis = dict(c.execute("SELECT id, fee_basis FROM positions"))
     charged = dict(c.execute("SELECT id, fees_charged FROM positions"))
     src = [r[0] for r in c.execute("SELECT fee_source FROM trades ORDER BY id")]
-    assert basis == {1: "LEGACY", 2: "NET", 3: "NET", 4: "NET", 5: "LEGACY"}
-    assert charged[1] == 0 and abs(charged[2] - 0.2) < 1e-12 and abs(charged[3]) < 1e-12 and abs(charged[4] - 0.1) < 1e-12 and charged[5] == 0
-    assert src == ["LEGACY", "LEGACY", "REPORTED", "REPORTED", "REPORTED", "REPORTED", "ZERO_UNVERIFIED", "LEGACY", "REPORTED"]
+    assert basis == {1: "LEGACY", 2: "NET", 3: "NET", 4: "NET", 5: "LEGACY", 6: "LEGACY"}
+    assert charged[1] == 0 and abs(charged[2] - 0.2) < 1e-12 and abs(charged[3]) < 1e-12 and abs(charged[4] - 0.1) < 1e-12
+    assert charged[5] == 0 and charged[6] == 0
+    assert src == ["LEGACY", "LEGACY", "REPORTED", "REPORTED", "REPORTED", "REPORTED", "ZERO_UNVERIFIED", "LEGACY", "REPORTED",
+                   "LEGACY", "ZERO_UNVERIFIED"]
     r = L.ledger(L.connect(path))
-    assert r["fee_sources"] == {"LEGACY": 3, "REPORTED": 5, "ZERO_UNVERIFIED": 1}
-    # position 4's fee-0 fill is not reconstructed: its books stay as recorded
-    assert abs(r["bots"]["b"]["net"] - ((0.8 - 0.2) + 0.6 + 0.7)) < 1e-9
+    assert r["fee_sources"] == expected_sources
+    # the fee-0 fills recorded after migration 13 (positions 4 and 6) are not given an invented fee
+    assert abs(r["bots"]["b"]["net"] - expected_net) < 1e-9
+
+
+def test_a_zero_fee_fill_after_migration_13_on_a_legacy_position_keeps_its_zero():
+    """Case 1 of the owner's 14 Dec review, through the migration: a legacy position closed after migration 13 by a zero-fee fill."""
+    path = os.path.join(tempfile.mkdtemp(), "z.db")
+    _db_at(13, path)
+    c = sqlite3.connect(path)
+    c.execute("INSERT INTO positions(id,bot_id,exchange,environment,symbol,side,quantity,average_price,status,realized_pnl,entry_fees,"
+              "fees_included,updated_at) VALUES (1,'b','paper','PAPER','S','BUY',0,100.0,'CLOSED',1.0,0,0,?)", (now_iso(),))
+    for i, (side, when) in enumerate((("BUY", "2026-11-01T00:00:00+00:00"), ("SELL", now_iso()))):
+        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,exchange_trade_id,correlation_id,created_at,position_id) "
+                  "VALUES (?,?,'S',?,1.0,100.0,0,?,?,?,1)", (i + 1, "PAPER", side, f"z{i}", "c", when))
+    c.commit()
+    c.close()
+    Database(path)
+    src = [r[0] for r in sqlite3.connect(path).execute("SELECT fee_source FROM trades ORDER BY id")]
+    assert src == ["LEGACY", "ZERO_UNVERIFIED"]
+    r = L.ledger(L.connect(path))
+    assert abs(r["bots"]["b"]["net"] - (1.0 - 100.0 * 0.001)) < 1e-12   # only the pre-13 entry fee is reconstructed
 
 
 # ------------------------------------------------------------------------------------------------ Work 3: venue fee reports
@@ -352,3 +483,67 @@ def test_ledger_names_unreported_fees_instead_of_inventing_them():
     assert not db.is_pg
     r = L.ledger(L.connect(db.path), environment="LIVE")
     assert r["fee_sources"] == {"NOT_REPORTED": 1} and "reported no fee" in r["fee_gap"]
+
+
+# ------------------------------------------------------------------------------------------------ invalid fee reports (14 Dec review, case 3)
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -0.1, -1e-12])
+def test_an_invalid_fee_report_books_the_fill_and_no_fee(bad):
+    db, ad, eng = live(lambda o: bad, mode="ok")
+    r = run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    assert r.outcome == "EXECUTED" and r.state == "FILLED"
+    assert booked(db) == [(1.0, 0.0, "INVALID_REPORT")] and audits(db, "FEE_REPORT_INVALID") == 1
+    assert audits(db, "FEE_REPORT_DECREASED") == 0
+    with db.read() as c:
+        p = c.execute("SELECT quantity, entry_fees FROM positions").fetchone()
+    assert p["quantity"] == 1.0 and p["entry_fees"] == 0.0
+
+
+def test_an_explicit_zero_fee_is_a_reported_zero():
+    db, ad, eng = live(lambda o: 0.0, mode="ok")
+    run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    assert booked(db) == [(1.0, 0.0, "REPORTED")] and audits(db, "FEE_REPORT_INVALID") == 0
+
+
+def test_an_invalid_late_report_changes_nothing_and_a_valid_total_after_it_is_booked_whole():
+    db, ad, eng = live(lambda o: 0.1 * o.filled)
+    r = run(eng.execute(decision(qty=2.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    for bad in (float("nan"), float("inf"), -5.0):
+        report(db, eng, ad, r.order_id, fee=bad)                     # no new quantity: would have been a late fee
+    assert booked(db) == [(1.0, 0.1, "REPORTED")] and audits(db, "FEE_REPORT_INVALID") == 3
+    assert audits(db, "FEE_ADJUSTED") == 0 and audits(db, "FEE_REPORT_DECREASED") == 0
+    with db.read() as c:
+        assert abs(c.execute("SELECT entry_fees FROM positions").fetchone()[0] - 0.1) < 1e-12
+    report(db, eng, ad, r.order_id, status=OrderStatus.FILLED, filled=2.0, fee=0.2)
+    assert booked(db) == [(1.0, 0.1, "REPORTED"), (1.0, 0.1, "REPORTED")]
+
+
+def test_an_invalid_report_on_a_new_fill_then_a_valid_total_books_the_whole_total():
+    fees = iter([float("nan")])
+    db, ad, eng = live(lambda o: next(fees, None))
+    r = run(eng.execute(decision(qty=2.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    assert booked(db) == [(1.0, 0.0, "INVALID_REPORT")]
+    report(db, eng, ad, r.order_id, status=OrderStatus.FILLED, filled=2.0, fee=0.2)
+    assert booked(db) == [(1.0, 0.0, "INVALID_REPORT"), (1.0, 0.2, "REPORTED")]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, None, "0.1"])
+def test_the_position_store_refuses_an_invalid_fee(bad):
+    db, _ = tmp_db()
+    ps = PositionStore(db)
+    kw = dict(bot_id="b", exchange="fake", environment="LIVE", symbol="ETH/USDT")
+    with db.tx() as c:
+        pid = ps.open_or_add(c, side="BUY", quantity=1.0, price=100.0, stop_loss=95.0, fee=0.0, **kw)    # explicit zero is accepted
+        with pytest.raises(ValueError):
+            ps.open_or_add(c, side="BUY", quantity=1.0, price=100.0, stop_loss=95.0, fee=bad, **kw)
+        with pytest.raises(ValueError):
+            ps.reduce(c, quantity=0.5, price=101.0, exchange_confirmed=True, fee=bad, **kw)
+        p = c.execute("SELECT quantity, entry_fees, realized_pnl FROM positions WHERE id=?", (pid,)).fetchone()
+    assert (p["quantity"], p["entry_fees"], p["realized_pnl"]) == (1.0, 0.0, 0.0)
+
+
+def test_ledger_names_invalid_fee_reports():
+    db, ad, eng = live(lambda o: float("nan"), mode="ok", sqlite=True)
+    run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    r = L.ledger(L.connect(db.path), environment="LIVE")
+    assert r["fee_sources"] == {"INVALID_REPORT": 1}
+    assert "negative, NaN or infinite" in r["fee_gap"], r["fee_gap"]

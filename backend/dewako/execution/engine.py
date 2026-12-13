@@ -504,7 +504,12 @@ class ExecutionEngine:
             # this update: with new quantity it goes on the new trade row, without it (a late or corrected fee) onto the order's last
             # trade. A repeated response books nothing; a total below what is booked is never "un-booked", only audited.
             fee, fee_source, late_fee = 0.0, "NOT_REPORTED", 0.0
-            if res.fee is not None:
+            if res.fee is not None and (not math.isfinite(res.fee) or res.fee < 0):
+                # a negative, NaN or infinite total is not a fee: the fill is booked, the fee is not, and it is audited
+                fee_source = "INVALID_REPORT"
+                self.audit.record("FEE_REPORT_INVALID", "WARNING", cid, resource=f"order:{order_id}",
+                                  metadata={"reported_total": str(res.fee)}, conn=c)
+            elif res.fee is not None:
                 fee_source = "REPORTED"
                 booked = c.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE order_id=?", (order_id,)).fetchone()[0]
                 unbooked = res.fee - booked

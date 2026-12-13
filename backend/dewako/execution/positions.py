@@ -5,6 +5,8 @@ closing order FILLED. Nothing else can set CLOSED.
 """
 from __future__ import annotations
 
+import math
+
 from typing import Any
 from typing import Optional
 
@@ -37,6 +39,7 @@ class PositionStore:
         `fee` is this fill's fee in the quote currency: kept as the position's entry_fees and charged against realised P&L as the position
         is reduced, so a closed position's realized_pnl is after every fee (fee_basis NET). A position opened before migration 13
         (fee_basis LEGACY) is first adopted (see _adopt_legacy) when `legacy_fee_rate` is given."""
+        self._check_fee(fee)
         if market_type != "SPOT":
             raise PositionError(f"{market_type} positions are NOT_IMPLEMENTED")
         ts = now_iso()
@@ -76,6 +79,7 @@ class PositionStore:
         added to fees_charged. For a LEGACY position (opened before migration 13) entry_fees holds only fees recorded since; with
         `legacy_fee_rate` (paper venues) it is first adopted, so its pre-migration entry fee is charged too (see _adopt_legacy).
         `exchange_confirmed` must be True for LIVE (the order is FILLED on the exchange); otherwise nothing is closed."""
+        self._check_fee(fee)
         row = c.execute("SELECT * FROM positions WHERE bot_id=? AND exchange=? AND environment=? AND symbol=? AND status<>'CLOSED'",
                         (bot_id, exchange, environment, symbol)).fetchone()
         if row is None:
@@ -101,6 +105,12 @@ class PositionStore:
                   "updated_at=? WHERE id=?", (left, new_status, pnl, share, fee + share, ts, row["id"]))
         self._event(c, row["id"], "POSITION_REDUCED", row["status"], new_status, quantity, price, order_id, correlation_id)
         return row["id"], pnl, False
+
+    @staticmethod
+    def _check_fee(fee: float) -> None:
+        """The engine filters venue reports (INVALID_REPORT); this stops a programming error from writing one into the books."""
+        if not isinstance(fee, (int, float)) or not math.isfinite(fee) or fee < 0:
+            raise ValueError(f"a fee must be a finite number >= 0, got {fee!r}")
 
     def _adopt_legacy(self, c: Any, row: Any, legacy_fee_rate: Optional[float], correlation_id: str) -> Any:
         """A position opened before migration 13 (fee_basis LEGACY) has its entry fee nowhere in the books: those trade rows say fee 0
