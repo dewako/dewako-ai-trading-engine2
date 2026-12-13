@@ -4,9 +4,12 @@ Every scenario runs through the real Execution Engine (paper exchange, or the sc
 the books against cash where the venue is paper:   paper cash == 10,000 + sum(net result of closed positions)   to the cent.
 """
 import importlib.util
+import math
 import os
+import re
 import sqlite3
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -486,7 +489,8 @@ def test_ledger_names_unreported_fees_instead_of_inventing_them():
 
 
 # ------------------------------------------------------------------------------------------------ invalid fee reports (14 Dec review, case 3)
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -0.1, -1e-12])
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")   # a str fee pushed past validation, on purpose
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -0.1, -1e-12, True, False, "0.1"])
 def test_an_invalid_fee_report_books_the_fill_and_no_fee(bad):
     db, ad, eng = live(lambda o: bad, mode="ok")
     r = run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
@@ -526,7 +530,7 @@ def test_an_invalid_report_on_a_new_fill_then_a_valid_total_books_the_whole_tota
     assert booked(db) == [(1.0, 0.0, "INVALID_REPORT"), (1.0, 0.2, "REPORTED")]
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, None, "0.1"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, None, "0.1", True, False])
 def test_the_position_store_refuses_an_invalid_fee(bad):
     db, _ = tmp_db()
     ps = PositionStore(db)
@@ -546,4 +550,211 @@ def test_ledger_names_invalid_fee_reports():
     run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
     r = L.ledger(L.connect(db.path), environment="LIVE")
     assert r["fee_sources"] == {"INVALID_REPORT": 1}
-    assert "negative, NaN or infinite" in r["fee_gap"], r["fee_gap"]
+    assert "negative, NaN, infinite or non-numeric fee: booked as 0, real fee unknown" in r["fee_gap"], r["fee_gap"]
+
+
+# ------------------------------------------------------------------------------------------------ 14 Dec review, second round
+def _fees(db):
+    with db.read() as c:
+        return c.execute("SELECT COALESCE(SUM(fee),0) FROM trades").fetchone()[0]
+
+
+def test_audit_keeps_the_invalid_value_as_received():
+    db, ad, eng = live(lambda o: True, mode="ok")
+    run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    with db.read() as c:
+        meta = c.execute("SELECT metadata FROM audit_log WHERE action='FEE_REPORT_INVALID'").fetchone()[0]
+    assert "True" in str(meta) and booked(db) == [(1.0, 0.0, "INVALID_REPORT")]
+
+
+def test_an_explicit_negative_zero_is_booked_as_a_plain_zero():
+    db, ad, eng = live(lambda o: -0.0, mode="ok")
+    run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    with db.read() as c:
+        fee, src = c.execute("SELECT fee, fee_source FROM trades").fetchone()
+    assert (fee, src) == (0.0, "REPORTED") and math.copysign(1.0, fee) == 1.0
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")   # a str fee pushed past validation, on purpose
+def test_invalid_reports_between_valid_ones_leave_the_cumulative_total_intact():
+    """Case 1: valid 0.1 on fill 1, an invalid total with fill 2, then the valid total 0.2 without new quantity: the missing 0.1 is booked
+    once (on fill 2); repeating it or sending invalid ones changes nothing; the final fill books only its own part of the total."""
+    db, ad, eng = live(lambda o: 0.1 * o.filled)
+    r = run(eng.execute(decision(qty=4.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    assert booked(db) == [(2.0, 0.2, "REPORTED")]
+    report(db, eng, ad, r.order_id, filled=3.0, fee=float("nan"))                  # fill 2 arrives with a NaN total
+    assert booked(db) == [(2.0, 0.2, "REPORTED"), (1.0, 0.0, "INVALID_REPORT")]
+    report(db, eng, ad, r.order_id, fee=0.3)                                         # the valid total, no new quantity
+    assert booked(db) == [(2.0, 0.2, "REPORTED"), (1.0, 0.1, "REPORTED")] and audits(db, "FEE_ADJUSTED") == 1
+    for again in (0.3, float("inf"), True, -1.0, "0.3", 0.3):
+        report(db, eng, ad, r.order_id, fee=again)
+    assert booked(db) == [(2.0, 0.2, "REPORTED"), (1.0, 0.1, "REPORTED")] and audits(db, "FEE_ADJUSTED") == 1
+    assert audits(db, "FEE_REPORT_INVALID") == 5 and audits(db, "FEE_REPORT_DECREASED") == 0
+    report(db, eng, ad, r.order_id, status=OrderStatus.FILLED, filled=4.0, fee=0.4)
+    assert booked(db) == [(2.0, 0.2, "REPORTED"), (1.0, 0.1, "REPORTED"), (1.0, 0.1, "REPORTED")]
+    with db.read() as c:
+        assert abs(c.execute("SELECT entry_fees FROM positions").fetchone()[0] - 0.4) < 1e-12
+
+
+def test_an_invalid_report_is_not_taken_as_the_new_total():
+    """Case 1: after invalid reports the comparison base is still what is booked, so a lower valid total is a decrease (audited, not
+    un-booked) and an equal one books nothing."""
+    db, ad, eng = live(lambda o: 0.1 * o.filled)
+    r = run(eng.execute(decision(qty=2.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    for bad in (float("nan"), -0.1, float("-inf")):
+        report(db, eng, ad, r.order_id, fee=bad)
+    report(db, eng, ad, r.order_id, fee=0.1)
+    assert booked(db) == [(1.0, 0.1, "REPORTED")] and audits(db, "FEE_ADJUSTED") == 0
+    report(db, eng, ad, r.order_id, fee=0.05)
+    assert booked(db) == [(1.0, 0.1, "REPORTED")] and audits(db, "FEE_REPORT_DECREASED") == 1
+
+
+def test_invalid_reports_on_every_fill_then_one_valid_total_books_it_once():
+    db, ad, eng = live(lambda o: float("nan"))
+    r = run(eng.execute(decision(qty=4.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    report(db, eng, ad, r.order_id, filled=3.0, fee=float("inf"))
+    assert booked(db) == [(2.0, 0.0, "INVALID_REPORT"), (1.0, 0.0, "INVALID_REPORT")] and _fees(db) == 0
+    report(db, eng, ad, r.order_id, fee=0.3)                                         # the whole total, late: onto the last fill
+    report(db, eng, ad, r.order_id, fee=0.3)
+    assert booked(db) == [(2.0, 0.0, "INVALID_REPORT"), (1.0, 0.3, "REPORTED")] and abs(_fees(db) - 0.3) < 1e-12
+    report(db, eng, ad, r.order_id, status=OrderStatus.FILLED, filled=4.0, fee=0.4)
+    assert booked(db)[-1] == (1.0, 0.1, "REPORTED") and abs(_fees(db) - 0.4) < 1e-12
+
+
+def test_an_invalid_exit_report_then_a_valid_total_lowers_pnl_once():
+    """The exit's fill 1 comes with a NaN total, a -inf report follows, and the valid total of both fills comes with fill 2: realised P&L
+    is the gross result minus every fee exactly once. (LIVE has no equity source, so the engine blocks trading after a LIVE close
+    instead of recording daily P&L: by design, unrelated to fees; the paper tests check daily P&L.)"""
+    db, ad, eng = live(lambda o: 0.1 * o.filled, mode="ok")
+    run(eng.execute(decision("buy", qty=2.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    ad.mode, ad.fee_of = "partial", (lambda o: float("nan"))
+    s = run(eng.execute(decision("sell", side=Side.SELL, qty=2.0), bot_id="bot", environment="LIVE", exchange="fake", intent="EXIT"))
+    report(db, eng, ad, s.order_id, fee=float("-inf"))
+    report(db, eng, ad, s.order_id, status=OrderStatus.FILLED, filled=2.0, fee=0.26)     # fill 2 with the valid total of both
+    with db.read() as c:
+        p = c.execute("SELECT realized_pnl, fees_charged, entry_fees, status FROM positions").fetchone()
+        sells = [tuple(r) for r in c.execute("SELECT fee, fee_source FROM trades WHERE side='SELL' ORDER BY id")]
+        gross = c.execute("SELECT SUM(CASE WHEN side='SELL' THEN quantity*price ELSE -quantity*price END) FROM trades").fetchone()[0]
+    assert sells == [(0.0, "INVALID_REPORT"), (0.26, "REPORTED")] and p["status"] == "CLOSED" and abs(p["entry_fees"]) < 1e-12
+    assert abs(p["realized_pnl"] - (gross - 0.2 - 0.26)) < 1e-9 and abs(p["fees_charged"] - 0.46) < 1e-12
+    assert abs(_fees(db) - 0.46) < 1e-12 and audits(db, "FEE_REPORT_INVALID") == 2
+
+
+def test_ledger_tells_covered_invalid_fills_from_unknown_ones():
+    db, ad, eng = live(lambda o: float("nan"), sqlite=True)
+    a = run(eng.execute(decision("a", qty=2.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    report(db, eng, ad, a.order_id, status=OrderStatus.FILLED, filled=2.0, fee=0.2)  # covered: the valid total 0.2 comes on fill 2
+    ad.mode = "ok"
+    run(eng.execute(decision("b", qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))  # not covered
+    r = L.ledger(L.connect(db.path), environment="LIVE")
+    assert r["fee_sources"] == {"INVALID_REPORT": 2, "REPORTED": 1}
+    assert "2 trade(s) whose venue reported a negative, NaN, infinite or non-numeric fee: booked as 0; 1 of them inside a later valid " \
+           "total of the same order, booked on a later fill; 1 real fee unknown" in r["fee_gap"], r["fee_gap"]
+
+
+# ------------------------------------------------------------------------------------------------ INVALID_REPORT and the schema
+def test_invalid_report_is_stored_on_this_database_without_any_constraint_in_the_way():
+    """Runs on PostgreSQL in the PostgreSQL CI jobs (tmp_db): the value goes through the real schema there."""
+    db, ad, eng = live(lambda o: float("nan"), mode="ok")
+    run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    assert booked(db) == [(1.0, 0.0, "INVALID_REPORT")]
+    with db.read() as c:
+        if db.is_pg:
+            checks = [r[0] for r in c.execute("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'trades'::regclass")]
+        else:
+            checks = [c.execute("SELECT sql FROM sqlite_master WHERE name='trades'").fetchone()[0]]
+    assert checks and not any(re.search(r"CHECK\s*\([^)]*fee_source", x, re.I) for x in checks), checks
+
+
+def test_migration_14_never_writes_invalid_report_and_keeps_the_ledger_rule_in_step():
+    import inspect
+    from dewako.persistence import migrations as M
+    (sql,) = [m[2] for m in M.MIGRATIONS if m[0] == 14]
+    assert "INVALID_REPORT" not in sql and not any("INVALID_REPORT" in x for v in M.MIGRATION_EXTRA[14].values() for x in v)
+    assert L.AFTER_13_SQLITE == M.AFTER_13_SQLITE
+    assert "INVALID_REPORT" in inspect.getsource(L.ledger)
+
+
+# ------------------------------------------------------------------------------------------------ migration 13's applied_at
+def test_migration_13_applied_at_is_a_utc_instant_on_this_database():
+    db, _ = tmp_db()
+    with db.read() as c:
+        if db.is_pg:                      # TIMESTAMPTZ: PostgreSQL itself says it is an instant within minutes of now, kept to microseconds
+            typ, age, us = c.execute(
+                "SELECT pg_typeof(applied_at)::text, EXTRACT(EPOCH FROM (now() - applied_at)), "
+                "EXTRACT(MICROSECONDS FROM applied_at)::bigint % 1000000 FROM schema_version WHERE version = 13").fetchone()
+            assert typ == "timestamp with time zone" and abs(float(age)) < 600, (typ, age)
+            assert c.execute("SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() "
+                             "AND table_name='trades' AND column_name='created_at'").fetchone()[0] == "timestamp with time zone"
+        else:                             # text from now_iso(): UTC, microseconds
+            v = c.execute("SELECT applied_at FROM schema_version WHERE version = 13").fetchone()[0]
+            assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?\+00:00", v), v
+            t = datetime.fromisoformat(v)
+            assert t.utcoffset() == timedelta(0) and abs((datetime.now(timezone.utc) - t).total_seconds()) < 600
+
+
+A13 = "2026-12-13T20:23:09.188085+00:00"
+# (created_at, label after migration 14) on both databases: microsecond neighbours, the exact instant, offsets that sort the wrong way as text
+BOTH = [("2026-12-13T20:23:09.188084+00:00", "LEGACY"), (A13, "ZERO_UNVERIFIED"), ("2026-12-13T20:23:09.188086+00:00", "ZERO_UNVERIFIED"),
+        ("2026-12-13T22:00:00+04:00", "LEGACY"),          # 18:00 UTC: after A13 as text, before it in time
+        ("2026-12-14T01:00:00+04:00", "ZERO_UNVERIFIED")]
+# text forms that only SQLite can hold
+SQLITE_ONLY = [("2026-12-13 21:00:00", "ZERO_UNVERIFIED"),     # space form: before A13 as text, after it in time
+               ("2026-12-13T20:23:09.5Z", "ZERO_UNVERIFIED"),
+               ("2026-12-13T20:23:09+00:00", "LEGACY"),        # no fraction
+               ("2026-12-13T20:23:09.1877+00:00", "LEGACY"),   # same millisecond, earlier: julianday() alone would call it later
+               ("not a date", "LEGACY")]                       # unreadable: the conservative side
+
+
+def test_the_after_migration_13_rule_on_this_database():
+    """The exact statement migration 14 runs on this database (SQLite locally, PostgreSQL in the PostgreSQL CI jobs), on real trade rows."""
+    from dewako.persistence import migrations as M
+    db, ad, eng = live(lambda o: 0.0)
+    cases = BOTH + ([] if db.is_pg else SQLITE_ONLY)
+    k = len(cases) - 1                    # the fake fills half the order first, then each report adds 1: k + 1 trades
+    r = run(eng.execute(decision(qty=2.0 * k, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    for n in range(k + 1, 2 * k + 1):
+        report(db, eng, ad, r.order_id, filled=float(n))
+    with db.tx() as c:
+        ids = [x[0] for x in c.execute("SELECT id FROM trades ORDER BY id")]
+        assert len(ids) == len(cases)
+        c.execute("UPDATE schema_version SET applied_at=? WHERE version=13", (A13,))
+        for tid, (when, _) in zip(ids, cases):
+            c.execute("UPDATE trades SET created_at=?, fee=0, fee_source='LEGACY' WHERE id=?", (when, tid))
+        for stmt in M.MIGRATION_EXTRA[14]["postgres" if db.is_pg else "sqlite"]:
+            c.execute(stmt)
+        got = [x[0] for x in c.execute("SELECT fee_source FROM trades ORDER BY id")]
+    assert got == [label for _, label in cases], list(zip(cases, got))
+
+
+def test_ledger_fallback_applies_the_same_rule_to_a_migration_13_database():
+    path = os.path.join(tempfile.mkdtemp(), "f.db")
+    _db_at(13, path)
+    c = sqlite3.connect(path)
+    c.execute("UPDATE schema_version SET applied_at=? WHERE version=13", (A13,))
+    c.execute("INSERT INTO positions(id,bot_id,exchange,environment,symbol,side,quantity,average_price,status,realized_pnl,entry_fees,"
+              "fees_included,updated_at) VALUES (1,'b','paper','PAPER','S','BUY',0,100.0,'CLOSED',0,0,0,?)", (A13,))
+    cases = BOTH + SQLITE_ONLY
+    for i, (when, _) in enumerate(cases):
+        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,exchange_trade_id,correlation_id,created_at,position_id) "
+                  "VALUES (?,'PAPER','S','BUY',1.0,100.0,0,?,'c',?,1)", (i + 1, f"x{i}", when))
+    c.commit()
+    c.close()
+    want = {}
+    for _, label in cases:
+        want[label] = want.get(label, 0) + 1
+    assert L.ledger(L.connect(path))["fee_sources"] == want
+
+
+def test_ledger_net_does_not_invent_a_fee_for_an_invalid_report():
+    """INVALID_REPORT is booked as 0 and not reconstructed: for a closed position the ledger's net is the engine's realised P&L."""
+    db, ad, eng = live(lambda o: 0.1 * o.filled, mode="ok", sqlite=True)
+    run(eng.execute(decision("buy", qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    ad.fee_of = lambda o: float("nan")
+    run(eng.execute(decision("sell", side=Side.SELL, qty=1.0), bot_id="bot", environment="LIVE", exchange="fake", intent="EXIT"))
+    with db.read() as c:
+        p = c.execute("SELECT realized_pnl, fees_charged, status FROM positions").fetchone()
+    assert p["status"] == "CLOSED" and abs(p["fees_charged"] - 0.1) < 1e-12
+    r = L.ledger(L.connect(db.path), environment="LIVE")
+    assert r["fee_sources"] == {"INVALID_REPORT": 1, "REPORTED": 1}
+    assert abs(r["bots"]["bot"]["net"] - p["realized_pnl"]) < 1e-12 and abs(r["bots"]["bot"]["fees"] - 0.1) < 1e-12

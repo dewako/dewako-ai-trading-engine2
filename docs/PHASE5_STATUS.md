@@ -61,9 +61,16 @@ does not authorise live trading, which stays LOCKED.
 4. A LEGACY position on a non-paper venue cannot be adopted (no known rate): its fees recorded after migration 14 are charged, its
    pre-migration entry fee is not.
 5. `ZERO_UNVERIFIED` rows (fee 0 written between migrations 13 and 14) cannot be told apart; they are kept as recorded, never reconstructed.
-   Migration 14 separates them from `LEGACY` rows by time: a trade `created_at` at or after the `applied_at` of migration 13. Both come
-   from the engine's own clock on the same machine; if that clock was moved back across the upgrade, a row could fall on the wrong side.
-   On the paper venue (fee rate 0.1%) a fee 0 written after migration 13 does not occur, so this matters only for a zero-fee venue.
+   Migration 14 separates them from `LEGACY` rows by time: a trade `created_at` at or after the `applied_at` of migration 13, compared as
+   instants on both databases (tested to the microsecond, across UTC offsets, `Z` and space forms). Both times come from the engine's own
+   clock on the same machine; if that clock was moved back across the upgrade, a row could fall on the wrong side. On the paper venue
+   (fee rate 0.1%) a fee 0 written after migration 13 does not occur, so this matters only for a zero-fee venue.
+7. A fee report that arrives after an order is FILLED is never read: the engine does not reconcile a FILLED order again. Fees must come
+   with the fills (the paper venue's do). This predates the accounting review.
+8. **Open (owner decision):** the order model (`Order.fee`, pydantic) turns a reported `true` into 1.0 before the engine sees it, so a
+   venue sending a boolean would have 1.0 booked as its fee. The engine and the position store reject a bool they receive, but cannot
+   see this one. Rejecting it in the model would make such an order fail to parse instead (no audit entry); not changed without approval.
+   No adapter that could send one exists today (paper computes its fee as a number).
 6. The ledger report reads the latest `paper_accounts` row as the one shared paper wallet.
 
 ## Phase 5 acceptance
