@@ -74,6 +74,22 @@ does not authorise live trading, which stays LOCKED.
    reconciliation fails and trading is blocked until a human reconciles the order. If the venue had in fact filled it, that fill is
    not in the books until then: the cost of refusing to guess. Numbers, numeric strings, 0 and null are accepted as before; negative,
    NaN and infinite totals still reach the engine, which books the fill with fee 0 (`INVALID_REPORT`) and audits them.
+   **Recovery, verified end to end** (`backend/tests/test_bool_fee_recovery.py`, a venue that really filled the order, full and partial,
+   SQLite and PostgreSQL): the engine keeps the client order id it chose before sending, never marks the order absent, books nothing
+   and blocks trading while the venue's answers cannot be parsed; after a CRITICAL `ORDER_UNRESOLVED` incident (3 attempts) it keeps
+   asking by client id at every recovery. Once an answer parses, the fill is booked from the venue exactly once (restart, duplicate and
+   concurrent reconciliation, a crash mid-booking, never resent), position and cash match the venue exactly, and trading resumes only
+   after a clean reconciliation run, an ADMIN closing the incident in writing, and an ADMIN re-enabling live if a failed run blocked it.
+9. **Open (owner decision): a venue that never stops sending a boolean fee.** The order stays `RECONCILING` and trading stays blocked
+   for good: no path books that fill (reconciliation records the venue's quantities as findings but never books; retry is blocked).
+   The remedy today is fixing the adapter, after which recovery is automatic and exact (item 8).
+10. **Balance check attributes fills by booking time (pre-existing).** A reconciliation run during the unreadable period stores a balance
+    snapshot that already contains the venue's fill; the fill is booked later, so the next run reports `balance_unexplained` (before ==
+    after, "explained by our fills" = the trade) although books and venue agree exactly. It is a human-only finding: an ADMIN must
+    resolve a false alarm. It over-reports, it does not hide a difference.
+11. **Evidence gaps (pre-existing):** a response that fails to parse is not stored, only its validation message (order events and
+    `ORDER_UNKNOWN` audit); and when the open-orders listing fails to parse, the run is recorded as `exchange_unreachable` (its detail
+    says `ValidationError`), although the exchange answered.
 
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
