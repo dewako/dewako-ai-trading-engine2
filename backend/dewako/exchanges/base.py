@@ -43,12 +43,13 @@ class InvalidExchangeResponse(ExchangeError):
     This is not "unreachable" and not a rejection or an absence: what the exchange said about the order is unknown to DEWAKO, so callers
     treat the outcome as unknown and reconcile. Adapters raise it through contract.parse_order(): `evidence` is the allowlisted order
     evidence (contract.order_evidence), `details` the allowlisted validation details (contract.validation_details), `operation` the
-    adapter call that received it. Its text is built from the details only."""
+    adapter call that received it."""
 
-    def __init__(self, operation: str, evidence: Any, details: list[dict]):
-        self.operation, self.evidence, self.details = operation, evidence, list(details)
-        super().__init__(f"invalid response to {operation}: " + "; ".join(
-            f"{'.'.join(str(p) for p in d.get('loc', [])) or 'value'}: {d.get('type')}" for d in self.details if isinstance(d, dict)))
+    def __init__(self, operation: Any, evidence: Any, details: Any):
+        # Stored as given (consumers re-check them through contract.safe_operation / order_evidence / safe_details); the message is
+        # fixed text, so str() of this error can never carry what an adapter put into it, and building it can never fail.
+        self.operation, self.evidence, self.details = operation, evidence, details
+        super().__init__("invalid response from the exchange (see the checked evidence)")
 
 
 class OrderOutcomeUnknown(ExchangeError):

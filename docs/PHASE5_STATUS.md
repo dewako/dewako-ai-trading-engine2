@@ -100,15 +100,21 @@ does not authorise live trading, which stays LOCKED.
       tag (else `<key>`); error type only if a pydantic built-in type or DEWAKO's own (else `custom_error`); a message from DEWAKO's
       own table for that type (never pydantic's or a validator's text, which can carry the input, transformed or not); the input's
       type. The boolean fee is DEWAKO's own error type `fee_is_boolean`, so it keeps its specific message;
-    - order answers (`contract.order_evidence`): `client_order_id` only in DEWAKO's own `DW` + 30-hex form, `exchange_order_id` only
-      digits or a UUID, `side` / `type` / `status` only known values, `quantity` / `filled` / `price` / `fee` only numbers (or booleans),
-      `timestamp` only ISO-8601 or an epoch number; `symbol` always withheld; anything else `{"withheld": <type>}`; other fields only
-      counted. Evidence or details an adapter builds by hand are re-checked the same way, and so is the operation name.
+    - order answers (`contract.order_evidence`): `client_order_id` only in DEWAKO's own `DW` + 30-hex form; `side` / `type` /
+      `status` only known values; `quantity` / `filled` / `price` / `fee` only finite numbers within |x| <= 10^12, at most 24
+      significant digits, |exponent| <= 30, numeric text at most 32 ASCII characters (booleans, NaN, infinity and anything larger are
+      withheld; null stays null); `timestamp` only ISO-8601 or epoch seconds / milliseconds within 2009..2099; `exchange_order_id`
+      only if the adapter documents a format (`EXCHANGE_ORDER_ID_FORMATS`: paper `P<n>`, sim `S<n>`; none for Binance, which has no
+      order support, or test doubles), the value matches it AND it equals the id already recorded for the order - otherwise withheld
+      with `id_check` (`no_documented_format`, `format_mismatch`, `format_ok_unconfirmed`, `differs_from_order`); `symbol` always
+      withheld; anything else `{"withheld": <type>}`; other fields only counted. Location integers are kept only as list positions
+      0..9999. Evidence, details and operation names an adapter builds by hand are re-checked the same way; malformed or unhashable
+      values (lists, dicts, sets, numbers, booleans, null, objects with hostile `str` / `==` / `hash`) never raise.
     Tested on SQLite and PostgreSQL with fake keys, secrets, signatures, tokens and passwords under `fee`, `price`, `quantity`,
     `exchange_order_id` and extra fields, as strings, bytes, numbers, 60-deep nesting, 500 values and 300 keys, as dict keys, error
     type names and discriminator tags, and in validators that base64-, hex-, ROT13-, URL-, JSON-encode, reverse, upper-case, space out
-    or slice the input: no fragment of any form reaches any table or the logs. Kept on purpose: numbers under numeric fields and
-    numeric exchange order ids (a numeric credential placed there would be stored).
+    or slice the input: no fragment of any form reaches any table or the logs. Kept on purpose: numbers within the bounds above under
+    numeric fields (a numeric credential of that size placed there would be stored).
 
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
