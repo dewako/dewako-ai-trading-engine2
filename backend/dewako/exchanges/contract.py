@@ -8,12 +8,17 @@ The execution engine remains the only caller of create_order/cancel_order.
 """
 from __future__ import annotations
 
+import json
+import math
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
-from dewako.exchanges.base import (AdapterCapabilities, ExchangeAdapter, NotImplementedForExchange, classify_error)
+from pydantic import BaseModel, ValidationError
+
+from dewako.core.types import Order
+from dewako.exchanges.base import (AdapterCapabilities, ExchangeAdapter, InvalidExchangeResponse, NotImplementedForExchange, classify_error)
 
 # An adapter may DECLARE any of these. The engine EXECUTES only in ORDER_ENVIRONMENTS_ENABLED. TESTNET is deliberately absent: the
 # database restricts order/position/trade environments to PAPER and LIVE (8 CHECK constraints) and no testnet adapter has been verified.
@@ -85,6 +90,60 @@ def redact(text: str, creds: Optional[dict] = None) -> str:
         if isinstance(v, str) and len(v) >= 4:
             text = text.replace(v, "***")
     return _SECRETISH.sub(lambda m: f"{m.group(1)}{m.group(2)}***", text)
+
+
+RESPONSE_EVIDENCE_LIMIT = 4000   # characters of JSON kept from one unparsable response
+_SECRET_FIELD = re.compile(r"(?i)(secret|passw|token|api[_-]?key|passphrase|authori[sz]ation|private|signature|listen[_-]?key|cookie|session)")
+
+
+def sanitize_response(raw: Any, limit: int = RESPONSE_EVIDENCE_LIMIT) -> Any:
+    """A raw exchange response made safe to store as evidence: fields whose NAME looks secret are replaced by "[redacted]", string
+    values go through redact() (key=value secrets, e.g. a signature in a URL), anything that is not JSON becomes text, non-finite numbers
+    become text, nesting stops at depth 6, lists at 50 items, dicts at 100 keys, strings at 1000 characters; if the result is still longer
+    than `limit` characters of JSON, only its first `limit` characters are kept, marked as truncated. Applying it twice changes nothing."""
+    def walk(v: Any, depth: int) -> Any:
+        if depth > 6:
+            return "[truncated: nested too deep]"
+        if isinstance(v, BaseModel):
+            v = v.model_dump(mode="python")
+        if isinstance(v, dict):
+            items = [(k, x) for k, x in v.items() if k != "[truncated]"]       # a marker from an earlier pass is carried, not counted
+            out = {str(k)[:100]: ("[redacted]" if _SECRET_FIELD.search(str(k)) else walk(x, depth + 1)) for k, x in items[:100]}
+            if len(items) > 100:
+                out["[truncated]"] = f"{len(items) - 100} more keys"
+            elif "[truncated]" in v:
+                out["[truncated]"] = str(v["[truncated]"])[:100]
+            return out
+        if isinstance(v, (list, tuple, set)):
+            seq = list(v)
+            marker = seq.pop() if seq and isinstance(seq[-1], str) and seq[-1].startswith("[truncated: ") and len(seq) == 51 else None
+            out_l = [walk(x, depth + 1) for x in seq[:50]]
+            return out_l + ([f"[truncated: {len(seq) - 50} more items]"] if len(seq) > 50 else [marker] if marker else [])
+        if v is None or isinstance(v, bool) or isinstance(v, int):
+            return v
+        if isinstance(v, float):
+            return v if math.isfinite(v) else repr(v)
+        if isinstance(v, (bytes, bytearray)):
+            v = bytes(v).decode("utf-8", "replace")
+        return redact(str(v))[:1000]
+    if isinstance(raw, dict) and set(raw) == {"truncated", "length", "head"} and raw["truncated"] is True:    # its own capped form
+        return {"truncated": True, "length": raw["length"] if isinstance(raw["length"], int) else 0, "head": redact(str(raw["head"]))[:limit]}
+    out = walk(raw, 0)
+    text = json.dumps(out, sort_keys=True)
+    if len(text) > limit:
+        return {"truncated": True, "length": len(text), "head": text[:limit]}
+    return out
+
+
+def parse_order(fields: Any, *, operation: str, raw: Any = None) -> Order:
+    """How an adapter turns an exchange's order response into an Order: `fields` are the Order fields the adapter mapped from the
+    exchange's answer, `raw` the answer itself (default: `fields`). If validation fails, InvalidExchangeResponse carries the sanitised
+    raw answer, so the engine can record what the exchange actually said."""
+    try:
+        return Order.model_validate(fields)
+    except ValidationError as e:
+        errors = [redact(f"{'.'.join(map(str, x['loc'])) or 'response'}: {x['msg']}")[:300] for x in e.errors()[:10]]
+        raise InvalidExchangeResponse(operation, sanitize_response(fields if raw is None else raw), errors) from e
 
 
 @dataclass(frozen=True)

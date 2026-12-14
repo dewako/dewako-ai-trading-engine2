@@ -5,6 +5,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from pydantic import ValidationError
+
 from dewako.core.types import Order, OrderRequest
 
 
@@ -34,6 +36,17 @@ class OrderNotFound(ExchangeError):
 
 class NotImplementedForExchange(NotConnected):
     """Feature is not implemented for this exchange. Never pretend it worked."""
+
+
+class InvalidExchangeResponse(ExchangeError):
+    """The exchange WAS reached and answered, but the answer could not be parsed or failed validation (e.g. a boolean fee).
+    This is not "unreachable" and not a rejection or an absence: what the exchange said about the order is unknown to DEWAKO, so callers
+    treat the outcome as unknown and reconcile. Adapters raise it through contract.parse_order(); `evidence` is the sanitised raw
+    response (contract.sanitize_response), `errors` the validation messages, `operation` the adapter call that received it."""
+
+    def __init__(self, operation: str, evidence: Any, errors: list[str]):
+        super().__init__(f"invalid response to {operation}: " + "; ".join(errors))
+        self.operation, self.evidence, self.errors = operation, evidence, list(errors)
 
 
 class OrderOutcomeUnknown(ExchangeError):
@@ -116,6 +129,8 @@ def classify_error(exc: BaseException) -> str:
         return "UNKNOWN_OUTCOME"
     if isinstance(exc, NotConnected):
         return "UNAVAILABLE"
+    if isinstance(exc, (InvalidExchangeResponse, ValidationError)):
+        return "INVALID_RESPONSE"     # reachable, unreadable answer: the outcome stays unknown (never final, see normalize_error)
     return "UNKNOWN_OUTCOME"        # anything unrecognised is NOT assumed to be a rejection
 
 

@@ -1,7 +1,8 @@
 """A LIVE test venue whose order-status responses can carry a boolean fee. The venue itself always holds the truth (client id, venue order id,
 filled quantity, price, actual fee, and its cash, which is charged that fee); only the response it sends goes through the real Order model,
 as an adapter would parse it. `bool_fee` switches the boolean on and off, to model a one-off bad response or a venue that keeps sending it."""
-from dewako.core.types import Order, OrderStatus
+from dewako.core.types import OrderStatus
+from dewako.exchanges.contract import parse_order
 from dewako.exchanges.base import ExchangeError, Fill, OrderNotFound
 from hardening_helpers import FakeLive
 
@@ -17,10 +18,19 @@ class BoolFeeExchange(FakeLive):
     def fee_of(self, o):               # the venue's actual cumulative fee for an order
         return round(RATE * o.filled * (o.price or self.price), 12)
 
+    def raw_answer(self, o, fee):
+        """What the venue sends: its own JSON, including request details an adapter must never store as they are."""
+        return {"orderId": o.exchange_order_id, "clientOrderId": o.client_order_id, "symbol": o.symbol.replace("/", ""),
+                "side": o.side.value, "status": o.status.value, "origQty": str(o.quantity), "executedQty": str(o.filled),
+                "price": str(o.price), "commission": fee, "commissionAsset": "USDT",
+                "request": {"apiKey": "LIVE-KEY-0123456789", "url": "https://venue.test/api/v3/order?symbol=BTCUSDT&timestamp=1&signature=9f8e7d6c5b4a",
+                            "headers": {"X-MBX-APIKEY": "LIVE-KEY-0123456789"}, "listenKey": "lk-0123456789"}}
+
     def _respond(self, endpoint, o):
         fee = True if self.bool_fee else self.fee_of(o)
         self.responses.append((endpoint, o.client_order_id, fee))
-        return Order.model_validate({**o.model_dump(), "fee": fee})       # the adapter's parse: raises on a boolean
+        # the adapter's parse: Order fields mapped from the venue's JSON; a boolean fee raises InvalidExchangeResponse with that JSON
+        return parse_order({**o.model_dump(), "fee": fee}, operation=endpoint, raw=self.raw_answer(o, fee))
 
     async def create_order(self, req):
         self.create_calls += 1
@@ -37,6 +47,8 @@ class BoolFeeExchange(FakeLive):
         return self._respond("get_order", o)
 
     async def get_open_orders(self, symbol=None):
+        if self.get_fails:
+            raise ExchangeError("exchange unreachable")
         return [self._respond("get_open_orders", o) for o in self.store.values() if o.status in (OrderStatus.OPEN, OrderStatus.PARTIAL)]
 
     def complete(self, client_order_id):                                  # the rest of a partial order fills on the venue

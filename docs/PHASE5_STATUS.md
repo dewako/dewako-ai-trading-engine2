@@ -80,16 +80,27 @@ does not authorise live trading, which stays LOCKED.
    asking by client id at every recovery. Once an answer parses, the fill is booked from the venue exactly once (restart, duplicate and
    concurrent reconciliation, a crash mid-booking, never resent), position and cash match the venue exactly, and trading resumes only
    after a clean reconciliation run, an ADMIN closing the incident in writing, and an ADMIN re-enabling live if a failed run blocked it.
-9. **Open (owner decision): a venue that never stops sending a boolean fee.** The order stays `RECONCILING` and trading stays blocked
-   for good: no path books that fill (reconciliation records the venue's quantities as findings but never books; retry is blocked).
-   The remedy today is fixing the adapter, after which recovery is automatic and exact (item 8).
-10. **Balance check attributes fills by booking time (pre-existing).** A reconciliation run during the unreadable period stores a balance
-    snapshot that already contains the venue's fill; the fill is booked later, so the next run reports `balance_unexplained` (before ==
-    after, "explained by our fills" = the trade) although books and venue agree exactly. It is a human-only finding: an ADMIN must
-    resolve a false alarm. It over-reports, it does not hide a difference.
-11. **Evidence gaps (pre-existing):** a response that fails to parse is not stored, only its validation message (order events and
-    `ORDER_UNKNOWN` audit); and when the open-orders listing fails to parse, the run is recorded as `exchange_unreachable` (its detail
-    says `ValidationError`), although the exchange answered.
+9. **A venue that never stops sending a boolean fee (owner decision, 14 Dec 2026: keep the adapter-fix approach; no manual ADMIN
+   booking of fills or fees).** The order stays `RECONCILING` and trading stays blocked: no path books that fill (reconciliation records
+   the venue's quantities as findings but never books; retry is blocked). The remedy is fixing the adapter, after which recovery is
+   automatic and exact (item 8).
+10. **Balance baseline (fixed 14 Dec 2026).** While DEWAKO's books are known to lag the exchange (an order in SUBMITTING / UNKNOWN /
+    RECONCILING, venue fills not booked yet, or a venue `filled` above ours) a reconciliation run does not compare balances and does not
+    store its snapshot as the baseline; it records `balance_check_deferred` (the reasons and the venue's balances; not human-only, it
+    clears by itself) and still checks the venue's own figures add up. The next settled run compares against the last settled
+    baseline, so the late booking is not reported as unexplained and a change the books do not explain (e.g. a withdrawal during the
+    period) is still reported. Remaining: (a) a fill that lands on the venue between the open-orders read and the balance read of the
+    same run is not seen as a lag and can still raise a false `balance_unexplained` (a narrow race, pre-existing); (b) for an adapter
+    without fill history, only unresolved orders and open orders' `filled` show a lag.
+11. **Unparsable answers (fixed 14 Dec 2026).** Adapters parse order answers with `contract.parse_order()`; a failure raises
+    `InvalidExchangeResponse` carrying the exchange's raw answer, sanitised (`contract.sanitize_response`: secret-looking field names
+    and `key=value` secrets redacted, non-JSON made text, bounded to 4,000 characters). The engine stores it with the order event
+    (`OUTCOME_UNKNOWN`, `RECONCILE_INCONCLUSIVE`, `CANCEL_OUTCOME_UNKNOWN`, `SYNC_UNTRUSTED_RESPONSE`) and in an
+    `EXCHANGE_RESPONSE_INVALID` audit entry, with the error labelled `INVALID_RESPONSE (<call>)`; an adapter that raises a bare
+    validation error still leaves the failing fields and their inputs. A reconciliation run records `exchange_response_invalid` (the
+    call, the errors, the sanitised answer) instead of `exchange_unreachable`, which is kept for failures where nothing was received.
+    An unparsable answer while syncing an active order is now treated like an untrusted answer (UNKNOWN, reconciliation required,
+    incident), where it used to be left unchanged as "could not reach the exchange".
 
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
