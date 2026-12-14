@@ -200,20 +200,6 @@ def safe_operation(op: Any) -> str:
     return op if type(op) is str and op in EXCHANGE_OPERATIONS else "other"
 
 
-@_never_raises(list)
-def validation_details(e: ValidationError, limit: int = 10) -> list[dict]:
-    """Where (allowlisted location parts), what kind (allowlisted error type), a message from DEWAKO's own table, and the input's type.
-    Neither the input nor pydantic's or a validator's message is kept: either can contain the input, transformed or not."""
-    out = []
-    for x in e.errors(include_url=False, include_context=False, include_input=True)[:limit]:
-        t = _safe_error_type(x.get("type"))
-        out.append({"loc": [_safe_loc(p) for p in x.get("loc", ())][:20], "type": t, "msg": _safe_message(t),
-                    "input_type": _type_name(x.get("input"))})
-    return out
-
-
-_DETAIL_KEYS = frozenset({"loc", "type", "input_type"})
-LOC_MAX_PARTS = 20
 DETAILS_MAX = 10             # absolute: no caller-supplied limit can raise it
 
 
@@ -223,6 +209,28 @@ def _details_limit(limit: Any) -> Optional[int]:
     if type(limit) is not int or limit < 0:
         return None
     return limit if limit < DETAILS_MAX else DETAILS_MAX
+LOC_MAX_PARTS = 20
+
+
+@_never_raises(list)
+def validation_details(e: ValidationError, limit: int = DETAILS_MAX) -> list[dict]:
+    """Where (allowlisted location parts), what kind (allowlisted error type), a message from DEWAKO's own table, and the input's type.
+    Neither the input nor pydantic's or a validator's message is kept: either can contain the input, transformed or not. At most
+    DETAILS_MAX details whatever `limit` says; a `limit` that is not an exact non-negative int is rejected: no details, and the
+    error is not read at all (the limit is checked before e.errors(); a limit of 0 does not read it either)."""
+    n = _details_limit(limit)
+    if not n:                                 # rejected (None) or 0
+        return []
+    out = []
+    for x in e.errors(include_url=False, include_context=False, include_input=True)[:n]:
+        t = _safe_error_type(x.get("type"))
+        loc = x.get("loc", ())
+        out.append({"loc": [_safe_loc(p) for p in (loc[:LOC_MAX_PARTS] if type(loc) is list or type(loc) is tuple else ())], "type": t,
+                    "msg": _safe_message(t), "input_type": _type_name(x.get("input"))})
+    return out
+
+
+_DETAIL_KEYS = frozenset({"loc", "type", "input_type"})
 
 
 @_never_raises(list)
@@ -249,7 +257,7 @@ def details_summary(details: list[dict]) -> str:
     return "; ".join(f"{'.'.join(str(p) for p in d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in details)
 
 
-def validation_summary(e: ValidationError, limit: int = 10) -> str:
+def validation_summary(e: ValidationError, limit: int = DETAILS_MAX) -> str:
     """One line per error: 'loc: type: message', from validation_details (no input, no free text)."""
     return details_summary(validation_details(e, limit))
 

@@ -11,7 +11,10 @@ import tracemalloc
 import pytest
 
 import secret_scan as S
-from dewako.exchanges.contract import DETAILS_MAX, LOC_MAX_PARTS, _is_withheld, order_evidence, safe_details
+from pydantic import ValidationError, create_model
+
+from dewako.exchanges.contract import (DETAILS_MAX, LOC_MAX_PARTS, _is_withheld, order_evidence, safe_details, validation_details,
+                                      validation_summary)
 from hardening_helpers import tmp_db
 
 BIG = 1_000_000
@@ -101,6 +104,83 @@ def test_a_malformed_limit_costs_nothing_on_a_huge_sequence(limit):
     details = [ONE] * BIG
     out, peak = peak_bytes(safe_details, details, limit=limit)
     assert len(out) in (0, 10) and peak < 64 * KB, peak
+
+
+# ------------------------------------------------------------------------------------------------ validation_details: the same limit
+def many_errors(n):
+    m = create_model(f"M{n}", **{f"f{i}": (float, ...) for i in range(n)})
+    try:
+        m()
+    except ValidationError as e:
+        return e
+    raise AssertionError("no error")
+
+
+class RecordingError:
+    """Stands in for a ValidationError: records whether errors() was read, and returns a prepared list."""
+    def __init__(self, errors):
+        self._errors, self.read = errors, 0
+
+    def errors(self, **_):
+        self.read += 1
+        return self._errors
+
+
+LIMITS = [(-1, 0), (0, 0), (1, 1), (10, 10), (11, 10), (10**1000, 10),
+          (True, 0), (False, 0), (1.5, 0), ("10", 0), (None, 0),
+          (-(10**1000), 0), (float("inf"), 0), (float("nan"), 0), (b"10", 0), ([10], 0), (HostileInt(5), 0)]
+
+
+@pytest.mark.parametrize("limit, want", LIMITS, ids=[f"{type(v).__name__}-{i}" for i, (v, _) in enumerate(LIMITS)])
+def test_validation_details_limit(limit, want):
+    out = validation_details(many_errors(50), limit=limit)
+    assert len(out) == want and all(d == {"loc": [d["loc"][0]], "type": "missing", "msg": "field required", "input_type": "dict"} for d in out)
+    summary = validation_summary(many_errors(50), limit=limit)
+    assert (summary.count(";") + 1 if summary else 0) == want
+
+
+@pytest.mark.parametrize("limit", [-1, 0, True, False, 1.5, "10", None, -(10**1000), HostileInt(5)])
+def test_a_rejected_or_zero_limit_never_reads_the_error(limit):
+    rec = RecordingError([{"loc": ("fee",), "type": "missing", "input": None}] * 50)
+    assert validation_details(rec, limit=limit) == [] and rec.read == 0
+
+
+@pytest.mark.parametrize("limit, want", [(1, 1), (10, 10), (11, 10), (10**1000, 10)])
+def test_a_valid_limit_reads_the_error_once(limit, want):
+    rec = RecordingError([{"loc": ("fee",), "type": "missing", "input": None}] * 50)
+    assert len(validation_details(rec, limit=limit)) == want and rec.read == 1
+
+
+def test_validation_details_slices_a_huge_location():
+    rec = RecordingError([{"loc": ("fee",) * BIG, "type": "missing", "input": None}, {"loc": ["fee"] * BIG, "type": "missing"}])
+    out, peak = peak_bytes(validation_details, rec)
+    assert [len(d["loc"]) for d in out] == [LOC_MAX_PARTS, LOC_MAX_PARTS] and peak < 64 * KB, peak
+    class LyingMeta(type):
+        def __eq__(cls, other):
+            return True                                       # "I am a list"
+
+        __hash__ = type.__hash__
+
+    class LyingLoc(metaclass=LyingMeta):
+        def __getitem__(self, item):
+            return ["fee"]
+
+        def __iter__(self):
+            return iter(["fee"])
+    odd = RecordingError([{"loc": "fee", "type": "missing"}, {"loc": iter(["fee"]), "type": "missing"}, {"type": "missing"},
+                          {"loc": LyingLoc(), "type": "missing"}])
+    assert [d["loc"] for d in validation_details(odd)] == [[], [], [], []]       # only exact lists and tuples are locations
+
+
+@pytest.mark.parametrize("limit", [l for l, _ in LIMITS] + [DETAILS_MAX, 2**63, 10**6])
+def test_neither_function_ever_returns_more_than_ten(limit):
+    big_err = many_errors(200)
+    assert len(validation_details(big_err, limit=limit)) <= DETAILS_MAX
+    assert len(validation_details(big_err)) == DETAILS_MAX
+    for seq in (list, tuple):
+        assert len(safe_details(seq([ONE] * 200), limit=limit)) <= DETAILS_MAX
+    assert len(safe_details([ONE] * 200)) == DETAILS_MAX
+    assert validation_summary(big_err, limit=limit).count(";") <= DETAILS_MAX - 1
 
 
 # ================================================================================================ 2. order_evidence and markers
