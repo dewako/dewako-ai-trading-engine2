@@ -140,15 +140,15 @@ def test_the_unparsable_answer_is_kept_sanitised_in_order_events_and_audit(mode)
         assert e["error"] == f"INVALID_RESPONSE ({op}): fee: fee_is_boolean: fee must be a number or null, not a boolean"
         kept = json.loads(e["exchange_response"])
         o = venue.store[kept["order"]["client_order_id"]]
-        assert kept["order"] == {"client_order_id": o.client_order_id, "exchange_order_id": o.exchange_order_id, "symbol": {"withheld": "str"},
+        assert kept["order"] == {"client_order_id": o.client_order_id, "exchange_order_id": {"withheld": "str", "id_check": "no_documented_format"}, "symbol": {"withheld": "str"},
                                  "side": "BUY", "type": "MARKET", "status": o.status.value, "quantity": str(o.quantity),
-                                 "filled": str(o.filled), "price": str(o.price), "fee": True, "other_fields_withheld": 1}
+                                 "filled": str(o.filled), "price": str(o.price), "fee": {"withheld": "bool"}, "other_fields_withheld": 1}
         assert kept["validation_errors"] == [{"loc": ["fee"], "type": "fee_is_boolean",
                                               "msg": "fee must be a number or null, not a boolean", "input_type": "bool"}]
     audits = [a["metadata"] if isinstance(a["metadata"], dict) else json.loads(a["metadata"])
               for a in rows(db, "SELECT metadata FROM audit_log WHERE action='EXCHANGE_RESPONSE_INVALID' ORDER BY id")]
     assert [a["error"].split(":")[0] for a in audits] == ["INVALID_RESPONSE (create_order)", "INVALID_RESPONSE (get_order)"]
-    assert all(a["response"]["order"]["fee"] is True and "request" not in json.dumps(a["response"]) for a in audits)
+    assert all(a["response"]["order"]["fee"] == {"withheld": "bool"} and "request" not in json.dumps(a["response"]) for a in audits)
     text = stored_text(db)
     assert not any(s in text for s in SECRETS), [s for s in SECRETS if s in text]
 
@@ -175,7 +175,7 @@ def test_an_adapter_that_does_not_use_parse_order_still_leaves_evidence():
 def test_classification_of_an_invalid_response():
     with pytest.raises(InvalidExchangeResponse) as e:
         parse_order({"fee": True, "apiKey": "x"}, operation="create_order")
-    assert e.value.operation == "create_order" and e.value.evidence == {"fee": True, "other_fields_withheld": 1}
+    assert e.value.operation == "create_order" and e.value.evidence == {"fee": {"withheld": "bool"}, "other_fields_withheld": 1}
     assert e.value.evidence == order_evidence(e.value.evidence)
     assert classify_error(e.value) == "INVALID_RESPONSE"
     n = normalize_error(e.value, operation="create_order", adapter="fake")
@@ -187,7 +187,7 @@ def test_a_reconciliation_run_tells_an_unparsable_answer_from_an_unreachable_exc
     res = run(rec.run("fake"))
     (f,) = res["findings"]
     assert (res["result"], res["state"], f["type"], f["operation"]) == ("ERROR", "FAILED", "exchange_response_invalid", "get_open_orders")
-    assert f["response"]["order"]["fee"] is True and f["response"]["order"]["other_fields_withheld"] == 1
+    assert f["response"]["order"]["fee"] == {"withheld": "bool"} and f["response"]["order"]["other_fields_withheld"] == 1
     assert f["errors"] == ["fee: fee_is_boolean: fee must be a number or null, not a boolean"]
     reason = rows(db, "SELECT reason FROM reconciliation_state WHERE scope='exchange:fake'")[0]["reason"]
     assert reason == "the exchange answered with a response DEWAKO could not parse"
@@ -212,7 +212,7 @@ def test_an_unparsable_sync_answer_blocks_like_an_untrusted_one_and_unreachable_
     venue.get_fails, venue.bool_fee = False, True
     assert [(x.outcome, x.state) for x in run(eng.sync_active_orders("LIVE"))] == [("UNRESOLVED", "UNKNOWN")]           # invalid
     (e,) = rows(db, "SELECT error, exchange_response FROM order_events WHERE event_type='SYNC_UNTRUSTED_RESPONSE'")
-    assert e["error"].startswith("INVALID_RESPONSE (get_order)") and json.loads(e["exchange_response"])["order"]["fee"] is True
+    assert e["error"].startswith("INVALID_RESPONSE (get_order)") and json.loads(e["exchange_response"])["order"]["fee"] == {"withheld": "bool"}
     assert "SYNC_RESPONSE_UNTRUSTED" in [x["kind"] for x in rows(db, "SELECT kind FROM incidents WHERE status='OPEN'")]
     assert next_order(eng, "blocked").outcome == "BLOCKED"
 

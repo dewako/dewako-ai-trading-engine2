@@ -79,7 +79,7 @@ class ReconciliationService:
                 # where and why from allowlists only, never values the exchange sent
                 if isinstance(e, InvalidExchangeResponse):
                     op, details = safe_operation(e.operation), safe_details(e.details)
-                    evidence = {"order": order_evidence(e.evidence), "validation_errors": details}
+                    evidence = {"order": order_evidence(e.evidence, exchange=getattr(adapter, "name", None)), "validation_errors": details}
                 else:
                     op, details = step, validation_details(e)
                     evidence = {"validation_errors": details}

@@ -11,7 +11,6 @@ import codecs
 import json
 import logging
 import urllib.parse
-import uuid
 from typing import Annotated, Literal, Union
 
 import pytest
@@ -276,7 +275,7 @@ def test_details_built_elsewhere_are_rechecked():
     forged_exc = InvalidExchangeResponse(f"get_order?sig={SIGNATURE}", {"exchange_order_id": SECRET, "apiKey": API_KEY}, forged)
     text, evidence = _failure(forged_exc)                           # an adapter that built the exception by hand, carelessly
     assert text.startswith("INVALID_RESPONSE (other): fee.<key>.3: custom_error: ")
-    assert evidence["order"] == {"exchange_order_id": {"withheld": "str"}, "other_fields_withheld": 1}
+    assert evidence["order"] == {"exchange_order_id": {"withheld": "str", "id_check": "no_documented_format"}, "other_fields_withheld": 1}
     assert leaked(text) == [] and leaked(json.dumps(evidence)) == []
 
 
@@ -315,22 +314,24 @@ def test_transformed_inputs_reach_no_table_or_log(how, caplog):
 
 # ================================================================================================ order evidence: an explicit allowlist
 def test_order_evidence_keeps_only_values_that_pass_each_fields_check():
-    uid = str(uuid.UUID(int=7))
-    good = {"client_order_id": "DW" + "a" * 30, "exchange_order_id": "123456789", "symbol": "BTC/USDT", "side": "buy", "type": "MARKET",
-            "status": "filled", "quantity": "1.5", "filled": 0.5, "price": "100.25", "fee": True, "timestamp": "2026-12-14T06:00:00Z"}
-    assert order_evidence(good) == {**good, "side": "BUY", "status": "FILLED", "symbol": {"withheld": "str"}}
-    assert order_evidence({"exchange_order_id": uid})["exchange_order_id"] == uid
+    good = {"client_order_id": "DW" + "a" * 30, "exchange_order_id": "P42", "symbol": "BTC/USDT", "side": "buy", "type": "MARKET",
+            "status": "filled", "quantity": "1.5", "filled": 0.5, "price": "100.25", "fee": "0.1", "timestamp": "2026-12-14T06:00:00Z"}
+    assert order_evidence(good, exchange="paper", known_exchange_order_id="P42") == {**good, "side": "BUY", "status": "FILLED",
+                                                                                      "symbol": {"withheld": "str"}}
     bad = {"client_order_id": API_KEY, "exchange_order_id": SECRET, "symbol": "FAKE" + "TOKEN", "side": TOKEN, "type": PASSWORD,
            "status": {"s": SIGNATURE}, "quantity": SIGNATURE, "filled": [PASSWORD], "price": {"p": NUMERIC}, "fee": TOKEN.encode(),
            "timestamp": f"2026-12-14 {SECRET}", "apiKey": API_KEY, "info": {"deep": [TOKEN]}}
     out = order_evidence(bad)
-    assert out == {"client_order_id": {"withheld": "str"}, "exchange_order_id": {"withheld": "str"}, "symbol": {"withheld": "str"},
+    assert out == {"client_order_id": {"withheld": "str"}, "exchange_order_id": {"withheld": "str", "id_check": "no_documented_format"}, "symbol": {"withheld": "str"},
                    "side": {"withheld": "str"}, "type": {"withheld": "str"}, "status": {"withheld": "dict"},
                    "quantity": {"withheld": "str"}, "filled": {"withheld": "list"}, "price": {"withheld": "dict"},
                    "fee": {"withheld": "bytes"}, "timestamp": {"withheld": "str"}, "other_fields_withheld": 2}
-    assert order_evidence(out) == out and order_evidence(order_evidence(good)) == order_evidence(good)     # idempotent
+    kept = order_evidence(good, exchange="paper", known_exchange_order_id="P42")
+    assert order_evidence(out) == out and order_evidence(kept) == {**kept, "exchange_order_id": {"withheld": "str", "id_check": "no_documented_format"}}
+    assert order_evidence(kept, exchange="paper", known_exchange_order_id="P42") == kept                     # idempotent with context
     assert order_evidence(SECRET) == {"withheld": "str"} and order_evidence([API_KEY]) == {"withheld": "list"}
-    assert order_evidence({"price": float("nan"), "fee": NUMERIC, "quantity": "1e-3"}) == {"price": "nan", "fee": NUMERIC, "quantity": "1e-3"}
+    assert order_evidence({"price": float("nan"), "fee": NUMERIC, "quantity": "1e-3"}) == {"price": {"withheld": "float"},
+                                                                                             "fee": {"withheld": "int"}, "quantity": "1e-3"}
     assert leaked(json.dumps(out)) == []
 
 
@@ -341,8 +342,8 @@ def test_parse_order_keeps_no_value_outside_the_allowlist():
     with pytest.raises(Exception) as e:
         parse_order(fields, operation="create_order")
     ev = e.value.evidence
-    assert ev["exchange_order_id"] == ev["client_order_id"] == {"withheld": "str"} and ev["price"] == {"withheld": "dict"}
-    assert ev["fee"] is True and ev["other_fields_withheld"] == 2
+    assert ev["exchange_order_id"] == {"withheld": "str", "id_check": "no_documented_format"} and ev["client_order_id"] == {"withheld": "str"} and ev["price"] == {"withheld": "dict"}
+    assert ev["fee"] == {"withheld": "bool"} and ev["other_fields_withheld"] == 2
     assert leaked(json.dumps(ev, default=str)) == [] and leaked(str(e.value)) == []
 
 
@@ -378,8 +379,8 @@ def test_secrets_under_ordinary_answer_fields_reach_no_table_or_log(caplog):
         run(eng.recover("LIVE"))
     res = run(ReconciliationService(db, safety, eng).run("fake"))
     (f,) = res["findings"]
-    assert f["response"]["order"]["exchange_order_id"] == {"withheld": "str"} and f["response"]["order"]["other_fields_withheld"] == 1
-    assert f["response"]["order"]["fee"] is True and f["response"]["order"]["quantity"] == "1.0"
+    assert f["response"]["order"]["exchange_order_id"] == {"withheld": "str", "id_check": "no_documented_format"} and f["response"]["order"]["other_fields_withheld"] == 1
+    assert f["response"]["order"]["fee"] == {"withheld": "bool"} and f["response"]["order"]["quantity"] == "1.0"
     with db.read() as c:
         kept = json.loads(c.execute("SELECT exchange_response FROM order_events WHERE event_type='OUTCOME_UNKNOWN'").fetchone()[0])
     assert kept["order"]["price"] == {"withheld": "dict"} and kept["order"]["client_order_id"].startswith("DW")
@@ -404,7 +405,7 @@ def test_reconciliation_rechecks_a_hand_built_invalid_response(caplog):
     res = run(ReconciliationService(db, safety, eng).run("fake"))
     (f,) = res["findings"]
     assert (f["type"], f["operation"]) == ("exchange_response_invalid", "other")
-    assert f["response"] == {"order": {"exchange_order_id": {"withheld": "str"}, "price": {"withheld": "str"}, "other_fields_withheld": 1},
+    assert f["response"] == {"order": {"exchange_order_id": {"withheld": "str", "id_check": "no_documented_format"}, "price": {"withheld": "str"}, "other_fields_withheld": 1},
                              "validation_errors": [{"loc": ["fee", "<key>"], "type": "custom_error",
                                                     "msg": "rejected by a custom validator", "input_type": "object"}]}
     assert leaked(stored_text(db)) == [] and leaked(caplog.text) == []
