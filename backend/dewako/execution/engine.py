@@ -22,8 +22,8 @@ from pydantic import ValidationError
 from dewako.core.types import Order, OrderRequest, OrderStatus, OrderType, RiskDecision, Side, utcnow
 from dewako.exchanges.base import (ExchangeAdapter, ExchangeError, InsufficientBalance, InvalidOrder, NotConnected,
                                    InvalidExchangeResponse, NotImplementedForExchange, OrderNotFound, OrderOutcomeUnknown)
-from dewako.exchanges.contract import (ORDER_ENVIRONMENTS_ENABLED, redact, refusals_for_submission, sanitize_response, validation_details,
-                                      validation_summary)
+from dewako.exchanges.contract import (ORDER_ENVIRONMENTS_ENABLED, details_summary, order_evidence, redact, refusals_for_submission,
+                                      safe_details, safe_operation, validation_details, validation_summary)
 from dewako.execution.order_store import OrderStore, StaleState
 from dewako.execution.positions import PositionError, PositionStore
 from dewako.execution.validation import (QuoteGuardConfig, QuoteGuardError, conservative_risk_price,
@@ -65,10 +65,12 @@ def _failure(e: BaseException) -> tuple[str, Optional[Any]]:
     """(error text for the order's events, sanitised response evidence or None). An answer the exchange DID send but that could not be
     parsed is labelled INVALID_RESPONSE and its sanitised raw content is kept; any other failure keeps its exception name (the exchange
     may not have been reached) and has no response to keep."""
-    if isinstance(e, InvalidExchangeResponse):
-        return f"INVALID_RESPONSE ({e.operation}): {_safe_error('; '.join(e.errors))}", sanitize_response(e.evidence)
+    if isinstance(e, InvalidExchangeResponse):  # re-checked: an adapter may have built it by hand
+        details = safe_details(e.details)
+        return (f"INVALID_RESPONSE ({safe_operation(e.operation)}): {details_summary(details)}"[:500],
+                {"order": order_evidence(e.evidence), "validation_errors": details})
     if isinstance(e, ValidationError):          # an adapter that parsed without contract.parse_order: where and why, never the input values
-        return f"INVALID_RESPONSE: {_safe_error(e)}", sanitize_response({"validation_errors": validation_details(e)})
+        return f"INVALID_RESPONSE: {_safe_error(e)}", {"validation_errors": validation_details(e)}
     return f"{type(e).__name__}: {_safe_error(e)}", None
 
 
@@ -429,7 +431,7 @@ class ExecutionEngine:
         bad = _valid(res, o)
         if bad:
             return await self._unknown(order_id, adapter, f"INVALID_RESPONSE (create_order): malformed response: {bad}", risk_scope,
-                                       sanitize_response(res))
+                                       {"order": order_evidence(res)})
         self.orders.transition(order_id, S.SUBMITTING, S.SUBMITTED, "EXCHANGE_ACK", correlation_id=cid,
                                exchange_order_id=res.exchange_order_id)
         self.audit.record_safely("ORDER_SUBMITTED", "OK", cid, resource=f"order:{order_id}", metadata={"exchange_order_id": res.exchange_order_id})
@@ -678,7 +680,7 @@ class ExecutionEngine:
         bad = _valid(res, o)
         if bad or _MAP.get(res.status) is S.UNKNOWN:
             self.orders.transition(order_id, st, S.RECONCILING, "RECONCILE_INCONCLUSIVE", actor="recovery", correlation_id=cid, error=bad or "status unknown",
-                                   exchange_response=sanitize_response(res))
+                                   exchange_response={"order": order_evidence(res)})
             return ExecResult("UNRESOLVED", order_id, S.RECONCILING.value, bad or "exchange status unknown")
         r = self._apply_exchange_order(order_id, S.RECONCILING, res, scope, adapter)
         self._maybe_clear_reconciliation(cid)

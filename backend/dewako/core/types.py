@@ -10,6 +10,7 @@ from enum import Enum
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 
 def utcnow() -> datetime:
@@ -131,8 +132,8 @@ class Order(BaseModel):
         has not reported a fee, and booking 1.0 (or a real-looking 0) for it would be inventing one. Numbers, numeric strings and None
         go on to the normal float validation; negative, NaN and infinite totals are left to the engine, which books them as
         INVALID_REPORT and audits them."""
-        if isinstance(v, bool):
-            raise ValueError(f"fee must be a number or null, not a boolean ({v!r})")
+        if isinstance(v, bool):           # a named error type: evidence keeps its fixed message (contract.DEWAKO_ERROR_MESSAGES)
+            raise PydanticCustomError("fee_is_boolean", "fee must be a number or null, not a boolean ({value})", {"value": v})
         return v
 
 

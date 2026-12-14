@@ -25,7 +25,7 @@ from typing import Optional
 from pydantic import ValidationError
 
 from dewako.exchanges.base import AccountBalance, ExchangeAdapter, InvalidExchangeResponse
-from dewako.exchanges.contract import redact, sanitize_response, validation_details
+from dewako.exchanges.contract import order_evidence, safe_details, safe_operation, validation_details
 from dewako.execution.engine import ExecutionEngine
 from dewako.execution.state_machine import OrderState as S
 from dewako.persistence.audit import AuditLog
@@ -76,14 +76,16 @@ class ReconciliationService:
         except Exception as e:
             if isinstance(e, (InvalidExchangeResponse, ValidationError)):
                 # The exchange answered; DEWAKO could not read the answer. Not "unreachable": keep what it said (sanitised).
+                # where and why from allowlists only, never values the exchange sent
                 if isinstance(e, InvalidExchangeResponse):
-                    op, errors, evidence = e.operation, e.errors, sanitize_response(e.evidence)
+                    op, details = safe_operation(e.operation), safe_details(e.details)
+                    evidence = {"order": order_evidence(e.evidence), "validation_errors": details}
                 else:
-                    op = step                           # where and why, never the input values
-                    errors = [f"{'.'.join(d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in validation_details(e)]
-                    evidence = sanitize_response({"validation_errors": validation_details(e)})
+                    op, details = step, validation_details(e)
+                    evidence = {"validation_errors": details}
                 finding = {"type": "exchange_response_invalid", "operation": op, "detail": type(e).__name__,
-                           "errors": [redact(x)[:300] for x in errors], "response": evidence}
+                           "errors": [f"{'.'.join(str(p) for p in d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in details],
+                           "response": evidence}
             else:
                 finding = {"type": "exchange_unreachable", "operation": step, "detail": type(e).__name__}
             return self._finish(exchange, scope, started, "ERROR", [finding], correlation_id)

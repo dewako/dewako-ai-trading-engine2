@@ -8,17 +8,23 @@ The execution engine remains the only caller of create_order/cancel_order.
 """
 from __future__ import annotations
 
-import json
+import dataclasses
 import math
 import re
+import typing
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Optional
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core.core_schema import ErrorType
 
+import dewako.core.types as _types
 from dewako.core.types import Order
-from dewako.exchanges.base import (AdapterCapabilities, ExchangeAdapter, InvalidExchangeResponse, NotImplementedForExchange, classify_error)
+from dewako.exchanges.base import (AccountBalance, AdapterCapabilities, ExchangeAdapter, Fill, InvalidExchangeResponse,
+                                   NotImplementedForExchange, classify_error)
 
 # An adapter may DECLARE any of these. The engine EXECUTES only in ORDER_ENVIRONMENTS_ENABLED. TESTNET is deliberately absent: the
 # database restricts order/position/trade environments to PAPER and LIVE (8 CHECK constraints) and no testnet adapter has been verified.
@@ -92,98 +98,184 @@ def redact(text: str, creds: Optional[dict] = None) -> str:
     return _SECRETISH.sub(lambda m: f"{m.group(1)}{m.group(2)}***", text)
 
 
-RESPONSE_EVIDENCE_LIMIT = 4000   # characters of JSON kept from one unparsable response
-_SECRET_FIELD = re.compile(r"(?i)(secret|passw|token|api[_-]?key|passphrase|authori[sz]ation|private|signature|listen[_-]?key|cookie|session)")
+# ------------------------------------------------------------------------------------------------ evidence: explicit allowlists only
+# Nothing an exchange sends, and nothing a validator writes, is stored as it is. Validation failures keep where (allowlisted location
+# parts), what kind (allowlisted error type), a message from DEWAKO's own table, and the input's type. Unparsable order answers keep
+# only the allowlisted order fields whose value passes that field's check; every other value is recorded as {"withheld": <type>}.
+
+_CORE_ERROR_TYPES = frozenset(typing.get_args(ErrorType))
+# DEWAKO's own validation errors (raised as PydanticCustomError with these types) and their fixed messages
+DEWAKO_ERROR_MESSAGES = {"fee_is_boolean": "fee must be a number or null, not a boolean"}
+_MESSAGES = {
+    "missing": "field required", "extra_forbidden": "field not allowed", "none_required": "must be null",
+    "float_parsing": "not a valid number", "float_type": "not a valid number", "finite_number": "not a finite number",
+    "int_parsing": "not a valid integer", "int_type": "not a valid integer", "int_from_float": "not a whole number",
+    "decimal_parsing": "not a valid decimal", "decimal_type": "not a valid decimal",
+    "bool_parsing": "not a valid boolean", "bool_type": "not a valid boolean",
+    "string_type": "not a string", "string_too_long": "too long", "string_too_short": "too short",
+    "string_pattern_mismatch": "wrong format", "enum": "not one of the allowed values", "literal_error": "not one of the allowed values",
+    "dict_type": "not an object", "list_type": "not a list", "tuple_type": "not a list", "model_type": "not a valid object",
+    "model_attributes_type": "not a valid object", "dataclass_type": "not a valid object",
+    "datetime_parsing": "not a valid date-time", "datetime_type": "not a valid date-time", "datetime_from_date_parsing": "not a valid date-time",
+    "date_parsing": "not a valid date", "date_type": "not a valid date",
+    "greater_than": "out of range", "greater_than_equal": "out of range", "less_than": "out of range", "less_than_equal": "out of range",
+    "multiple_of": "out of range", "too_long": "too many items", "too_short": "too few items",
+    "union_tag_invalid": "unknown variant", "union_tag_not_found": "variant missing", "json_invalid": "not valid JSON", "json_type": "not valid JSON",
+    "value_error": "rejected by a validator", "assertion_error": "rejected by a validator",
+}
+_INPUT_TYPES = {str: "str", bytes: "bytes", bytearray: "bytes", bool: "bool", int: "int", float: "float", type(None): "null",
+                dict: "dict", list: "list", tuple: "list", set: "list", frozenset: "list", Decimal: "decimal", datetime: "datetime"}
+_SAFE_LOC = (frozenset(f for c in vars(_types).values() if isinstance(c, type) and issubclass(c, BaseModel) and c is not BaseModel
+                       for f in c.model_fields)
+             | frozenset(f.name for c in (Fill, AccountBalance) for f in dataclasses.fields(c))
+             | frozenset({"float", "int", "str", "bool", "none", "bytes", "list", "dict", "tuple", "set", "decimal", "datetime", "date",
+                          "enum", "literal", "[key]"}))
+_LOC_FUNCTION = re.compile(r"function-(after|before|plain|wrap)\[[A-Za-z_][A-Za-z0-9_]{0,60}\(\)\]")
+EXCHANGE_OPERATIONS = frozenset({"create_order", "get_order", "cancel_order", "get_open_orders", "get_positions", "get_account_snapshot",
+                                 "get_fills", "get_balance"})
 
 
-def sanitize_response(raw: Any, limit: int = RESPONSE_EVIDENCE_LIMIT) -> Any:
-    """A raw exchange response made safe to store as evidence: fields whose NAME looks secret are replaced by "[redacted]", string
-    values go through redact() (key=value secrets, e.g. a signature in a URL), anything that is not JSON becomes text, non-finite numbers
-    become text, nesting stops at depth 6, lists at 50 items, dicts at 100 keys, strings at 1000 characters; if the result is still longer
-    than `limit` characters of JSON, only its first `limit` characters are kept, marked as truncated. Applying it twice changes nothing."""
-    def walk(v: Any, depth: int) -> Any:
-        if depth > 6:
-            return "[truncated: nested too deep]"
-        if isinstance(v, BaseModel):
-            v = v.model_dump(mode="python")
-        if isinstance(v, dict):
-            items = [(k, x) for k, x in v.items() if k != "[truncated]"]       # a marker from an earlier pass is carried, not counted
-            out = {str(k)[:100]: ("[redacted]" if _SECRET_FIELD.search(str(k)) else walk(x, depth + 1)) for k, x in items[:100]}
-            if len(items) > 100:
-                out["[truncated]"] = f"{len(items) - 100} more keys"
-            elif "[truncated]" in v:
-                out["[truncated]"] = str(v["[truncated]"])[:100]
-            return out
-        if isinstance(v, (list, tuple, set)):
-            seq = list(v)
-            marker = seq.pop() if seq and isinstance(seq[-1], str) and seq[-1].startswith("[truncated: ") and len(seq) == 51 else None
-            out_l = [walk(x, depth + 1) for x in seq[:50]]
-            return out_l + ([f"[truncated: {len(seq) - 50} more items]"] if len(seq) > 50 else [marker] if marker else [])
-        if v is None or isinstance(v, bool) or isinstance(v, int):
-            return v
-        if isinstance(v, float):
-            return v if math.isfinite(v) else repr(v)
-        if isinstance(v, (bytes, bytearray)):
-            v = bytes(v).decode("utf-8", "replace")
-        return redact(str(v))[:1000]
-    if isinstance(raw, dict) and set(raw) == {"truncated", "length", "head"} and raw["truncated"] is True:    # its own capped form
-        return {"truncated": True, "length": raw["length"] if isinstance(raw["length"], int) else 0, "head": redact(str(raw["head"]))[:limit]}
-    out = walk(raw, 0)
-    text = json.dumps(out, sort_keys=True)
-    if len(text) > limit:
-        return {"truncated": True, "length": len(text), "head": text[:limit]}
-    return out
+def _type_name(v: Any) -> str:
+    return _INPUT_TYPES.get(type(v), "object")
 
 
-def _input_strings(v: Any, depth: int = 0, out: Optional[set] = None) -> set:
-    """Every text form of an input's leaves (strings, numbers, bytes; inside dicts, lists and tuples), to be cut out of messages."""
-    out = set() if out is None else out
-    if depth > 6 or len(out) > 200:
-        return out
-    if isinstance(v, dict):
-        for k, x in v.items():
-            _input_strings(k, depth + 1, out)
-            _input_strings(x, depth + 1, out)
-    elif isinstance(v, (list, tuple, set, frozenset)):
-        for x in v:
-            _input_strings(x, depth + 1, out)
-    elif isinstance(v, (bytes, bytearray)):
-        out.update({bytes(v).decode("utf-8", "replace"), repr(bytes(v))})
-    elif v is not None and not isinstance(v, bool):
-        out.update({str(v), repr(v)})
-    return out
+def _safe_error_type(t: Any) -> str:
+    return t if isinstance(t, str) and (t in _CORE_ERROR_TYPES or t in DEWAKO_ERROR_MESSAGES) else "custom_error"
+
+
+def _safe_loc(part: Any) -> Any:
+    if isinstance(part, int) and not isinstance(part, bool):
+        return part
+    if isinstance(part, str) and (part in _SAFE_LOC or _LOC_FUNCTION.fullmatch(part)):
+        return part
+    return "<key>"
+
+
+def _safe_message(error_type: str) -> str:
+    return DEWAKO_ERROR_MESSAGES.get(error_type) or _MESSAGES.get(error_type) or (
+        "rejected by a custom validator" if error_type == "custom_error" else f"failed validation ({error_type})")
+
+
+def safe_operation(op: Any) -> str:
+    return op if isinstance(op, str) and op in EXCHANGE_OPERATIONS else "other"
 
 
 def validation_details(e: ValidationError, limit: int = 10) -> list[dict]:
-    """What a validation failure can safely say: where (loc), what kind of error (type), pydantic's message with every text form of the
-    input cut out (a validator may echo its input) and redacted, and the input's Python type. The input value itself is never kept,
-    whatever field it sits under: a secret in `fee` is as secret as one in `apiKey`."""
+    """Where (allowlisted location parts), what kind (allowlisted error type), a message from DEWAKO's own table, and the input's type.
+    Neither the input nor pydantic's or a validator's message is kept: either can contain the input, transformed or not."""
     out = []
-    for x in e.errors(include_url=False, include_context=False)[:limit]:
-        inp = x.get("input")
-        msg = str(x.get("msg", ""))
-        for t in sorted(_input_strings(inp), key=len, reverse=True):
-            if len(t) >= 4:
-                msg = msg.replace(t, "<input>")
-        out.append({"loc": [redact(str(p))[:100] for p in x.get("loc", ())], "type": str(x.get("type", ""))[:100],
-                    "msg": redact(msg)[:300], "input_type": type(inp).__name__})
+    for x in e.errors(include_url=False, include_context=False, include_input=True)[:limit]:
+        t = _safe_error_type(x.get("type"))
+        out.append({"loc": [_safe_loc(p) for p in x.get("loc", ())][:20], "type": t, "msg": _safe_message(t),
+                    "input_type": _type_name(x.get("input"))})
     return out
 
 
+def safe_details(details: Any, limit: int = 10) -> list[dict]:
+    """Re-check details from anywhere (e.g. an adapter-built InvalidExchangeResponse) against the same allowlists."""
+    out = []
+    for d in (details if isinstance(details, list) else [])[:limit]:
+        d = d if isinstance(d, dict) else {}
+        t = _safe_error_type(d.get("type"))
+        it = d.get("input_type")
+        out.append({"loc": [_safe_loc(p) for p in (d.get("loc") if isinstance(d.get("loc"), list) else [])][:20], "type": t,
+                    "msg": _safe_message(t), "input_type": it if it in set(_INPUT_TYPES.values()) | {"object"} else "object"})
+    return out
+
+
+def details_summary(details: list[dict]) -> str:
+    return "; ".join(f"{'.'.join(str(p) for p in d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in details)
+
+
 def validation_summary(e: ValidationError, limit: int = 10) -> str:
-    """One line per error: 'loc: type: message', from validation_details (no input values)."""
-    return "; ".join(f"{'.'.join(d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in validation_details(e, limit))
+    """One line per error: 'loc: type: message', from validation_details (no input, no free text)."""
+    return details_summary(validation_details(e, limit))
 
 
-def parse_order(fields: Any, *, operation: str, raw: Any = None) -> Order:
-    """How an adapter turns an exchange's order response into an Order: `fields` are the Order fields the adapter mapped from the
-    exchange's answer, `raw` the answer itself (default: `fields`). If validation fails, InvalidExchangeResponse carries the sanitised
-    raw answer, so the engine can record what the exchange actually said."""
+_NUMBER_TEXT = re.compile(r"[+-]?(\d{1,20}(\.\d{0,20})?|\.\d{1,20})([eE][+-]?\d{1,3})?")
+_CLIENT_ID = re.compile(r"DW[0-9a-f]{30}")                                        # DEWAKO's own (order_store.client_order_id)
+_EXCHANGE_ID = re.compile(r"\d{1,30}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_ISO_TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:?\d\d)?")
+
+
+def _withheld(v: Any) -> dict:
+    return {"withheld": _type_name(v)}
+
+
+def _is_withheld(v: Any) -> bool:
+    return isinstance(v, dict) and set(v) == {"withheld"} and v["withheld"] in set(_INPUT_TYPES.values()) | {"object"}
+
+
+def _number(v: Any) -> Any:
+    if v is None or isinstance(v, (bool, int)):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else repr(v)
+    if isinstance(v, Decimal):
+        return str(v) if v.is_finite() else repr(v)
+    if isinstance(v, str) and _NUMBER_TEXT.fullmatch(v.strip()):
+        return v.strip()
+    return _withheld(v)
+
+
+def _one_of(values: frozenset):
+    def check(v: Any) -> Any:
+        v = v.value if isinstance(v, Enum) else v
+        return v.upper() if isinstance(v, str) and v.upper() in values else _withheld(v)
+    return check
+
+
+def _matching(rx: re.Pattern):
+    def check(v: Any) -> Any:
+        return v if isinstance(v, str) and rx.fullmatch(v) else _withheld(v)
+    return check
+
+
+def _time(v: Any) -> Any:
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return v
+    return v if isinstance(v, str) and _ISO_TIME.fullmatch(v) else _withheld(v)
+
+
+ORDER_EVIDENCE_FIELDS = {
+    # symbol: always withheld - no pattern can tell a symbol from a short secret, and the order row already holds the real one
+    # (a mismatch is reported by the engine's own check, without the value)
+    "client_order_id": _matching(_CLIENT_ID), "exchange_order_id": _matching(_EXCHANGE_ID), "symbol": _withheld,
+    "side": _one_of(frozenset(x.value for x in _types.Side)), "type": _one_of(frozenset(x.value for x in _types.OrderType)),
+    "status": _one_of(frozenset(x.value for x in _types.OrderStatus)),
+    "quantity": _number, "filled": _number, "price": _number, "fee": _number, "timestamp": _time,
+}
+
+
+def order_evidence(x: Any) -> dict:
+    """What may be kept of an order answer DEWAKO could not trust: the allowlisted Order fields whose value passes that field's check
+    (numbers, known enum values, DEWAKO's own client-id form, numeric or UUID exchange ids, ISO times; never the symbol); anything
+    else as {"withheld": <type>}; other fields only counted. Applying it to its own output changes nothing."""
+    if isinstance(x, BaseModel):
+        x = x.model_dump(mode="python")
+    if not isinstance(x, dict):
+        return _withheld(x)
+    out: dict = {}
+    for k, check in ORDER_EVIDENCE_FIELDS.items():
+        if k in x:
+            out[k] = x[k] if _is_withheld(x[k]) else check(x[k])
+    others = sum(1 for k in x if k not in ORDER_EVIDENCE_FIELDS and k != "other_fields_withheld")
+    prior = x.get("other_fields_withheld")
+    others += prior if isinstance(prior, int) and not isinstance(prior, bool) and 0 <= prior < 10**6 else 0
+    if others:
+        out["other_fields_withheld"] = others
+    return out
+
+
+def parse_order(fields: Any, *, operation: str) -> Order:
+    """How an adapter turns an exchange's order answer into an Order (`fields`: the Order fields mapped from the answer). If validation
+    fails, InvalidExchangeResponse carries only allowlisted evidence (order_evidence) and validation details, never raw values."""
     try:
         return Order.model_validate(fields)
     except ValidationError as e:
-        errors = [f"{'.'.join(d['loc']) or 'response'}: {d['msg']}"[:300] for d in validation_details(e)]
-        raise InvalidExchangeResponse(operation, sanitize_response(fields if raw is None else raw), errors) from e
+        raise InvalidExchangeResponse(safe_operation(operation), order_evidence(fields), validation_details(e)) from e
 
 
 @dataclass(frozen=True)

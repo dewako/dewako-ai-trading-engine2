@@ -6,26 +6,25 @@ engine and the reconciliation service keep only: field location, error type, mes
 
 Every fake secret below contains FAKE (the repository's secret-scan stopword); none is a real credential.
 Runs on SQLite, and on PostgreSQL in the PostgreSQL CI jobs (tmp_db)."""
+import base64
+import codecs
 import json
 import logging
+import urllib.parse
+import uuid
+from typing import Annotated, Literal, Union
 
 import pytest
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
 
 from dewako.core.types import Order, OrderStatus
-from dewako.exchanges.contract import validation_details, validation_summary
+from dewako.exchanges.contract import order_evidence, parse_order, safe_details, validation_details, validation_summary
 from dewako.execution.engine import _failure, _safe_error
 from dewako.reconciliation.service import ReconciliationService
 from dewako.risk.state import RiskStateStore
 from hardening_helpers import FAKE_LIVE_ASK, FakeLive, decision, engine_for, make_live_ready, run, tmp_db
-
-API_KEY = "FAKE-apikey-AKIA0000EXAMPLE9"
-SECRET = "FAKE-secret-sk_live_51HxQpLEAK"
-SIGNATURE = "FAKE-signature-9f8e7d6c5b4a3210"
-TOKEN = "FAKE-token-eyJhbGciOiJIUzI1NiJ9"
-PASSWORD = "FAKE-password-hunter2hunter2"
-NUMERIC = 987654321123456                                  # a non-string value that must not appear either
-ALL = (API_KEY, SECRET, SIGNATURE, TOKEN, PASSWORD, str(NUMERIC))
+from secret_scan import API_KEY, NUMERIC, PASSWORD, SECRET, SIGNATURE, TOKEN, leaked, stored_text, tail
 
 # (field, value): ordinary field names; strings, nested structures and non-string values
 CASES = {
@@ -37,27 +36,14 @@ CASES = {
     "quantity-bytes": ("quantity", PASSWORD.encode()),
     "fee-tuple-in-dict": ("fee", {"k": (SECRET, {"deep": {"deeper": API_KEY}})}),
     "price-key-is-secret": ("price", {TOKEN: 1}),          # the secret as a dict KEY inside the value
+    "fee-60-deep": ("fee", None),                           # filled below: 60 levels of nesting with the secrets at the bottom
+    "price-500-values": ("price", [f"{s}-{i}" for i in range(100) for s in (API_KEY, SECRET, SIGNATURE, TOKEN, PASSWORD)]),
+    "quantity-300-keys": ("quantity", {f"k{i}": (SECRET if i % 2 else {"pw": PASSWORD, "n": NUMERIC}) for i in range(300)}),
 }
-
-
-def stored_text(db):
-    """Every value in every table of the database (order events, audit, findings, incidents, everything)."""
-    with db.read() as c:
-        if db.is_pg:
-            tables = [r[0] for r in c.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() "
-                                              "AND table_type = 'BASE TABLE'")]
-        else:
-            tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        out = []
-        for t in tables:
-            out += [str(v) for r in c.execute(f'SELECT * FROM "{t}"') for v in tuple(r) if v is not None]
-    assert len(tables) > 20
-    return "\n".join(out)
-
-
-def leaked(text):
-    """Any 10-character stretch of a secret: a truncated or partial copy is a leak too."""
-    return sorted({s for s in ALL for i in range(len(s) - 9) if s[i:i + 10] in text})
+_deep = {"bottom": [API_KEY, {"t": TOKEN}, NUMERIC]}
+for _i in range(60):
+    _deep = {f"level{_i}": _deep, "pw": PASSWORD}
+CASES["fee-60-deep"] = ("fee", _deep)
 
 
 class LeakyVenue(FakeLive):
@@ -125,7 +111,7 @@ def test_a_validator_that_echoes_its_input_in_the_message_is_cut():
         with pytest.raises(ValidationError) as e:
             Echo(fee=value)
         (d,) = validation_details(e.value)
-        assert d["loc"] == ["fee"] and d["type"] == "value_error" and d["msg"].startswith("Value error, cannot use fee ") and "<input>" in d["msg"]
+        assert d == {"loc": ["fee"], "type": "value_error", "msg": "rejected by a validator", "input_type": d["input_type"]}
         assert leaked(json.dumps(d)) == [] and leaked(_safe_error(e.value)) == [], d
 
 
@@ -142,12 +128,12 @@ def test_a_validator_that_echoes_single_nested_values_and_keys_is_cut():
     with pytest.raises(ValidationError) as e:
         Echo(fee={"outer": {TOKEN: {"pw": PASSWORD, "n": NUMERIC}}})
     (d,) = validation_details(e.value)
-    assert d["msg"] == "Value error, keys=<input>; pw=<input>; n=<input>" and d["input_type"] == "dict"
+    assert d == {"loc": ["fee"], "type": "value_error", "msg": "rejected by a validator", "input_type": "dict"}
     assert leaked(json.dumps(d)) == [] and leaked(_safe_error(e.value)) == []
 
 
 def test_non_string_inputs_are_described_by_type_only():
-    for value, want in ((True, "bool"), ({"a": 1}, "dict"), ([1, 2], "list"), (object(), "object"), (b"x", "bytes")):
+    for value, want in ((True, "bool"), ({"a": 1}, "dict"), ([1, 2], "list"), (object(), "object"), (b"x", "bytes"), ((1,), "list")):
         with pytest.raises(ValidationError) as e:
             Order.model_validate({**FakeLive()._order(_req()).model_dump(), "fee": value})
         assert validation_details(e.value)[0]["input_type"] == want
@@ -208,4 +194,217 @@ def test_no_secret_from_the_sync_and_cancel_paths(case, path, caplog):
     assert [e[0] for e in ev] == want
     assert all(e[1].startswith(f"INVALID_RESPONSE: 1 validation error(s) for Order: {field}: ") for e in ev)
     assert all(json.loads(e[2])["validation_errors"][0]["input_type"] == type(value).__name__ for e in ev)
+    assert leaked(stored_text(db)) == [] and leaked(caplog.text) == []
+
+
+# ================================================================================================ validators that transform the input
+TRANSFORMS = {
+    "base64": lambda v: base64.b64encode(str(v).encode()).decode(),
+    "hex": lambda v: str(v).encode().hex(),
+    "rot13": lambda v: codecs.encode(str(v), "rot13"),
+    "reversed": lambda v: str(v)[::-1],
+    "upper": lambda v: str(v).upper(),
+    "url": lambda v: urllib.parse.quote(str(v), safe=""),
+    "json": lambda v: json.dumps(v, default=str),
+    "spaced": lambda v: " ".join(str(v)),
+    "slice": lambda v: str(v)[5:25],
+}
+
+
+@pytest.mark.parametrize("how", list(TRANSFORMS))
+@pytest.mark.parametrize("value", [SECRET, {"auth": {"pw": PASSWORD}}, [TOKEN, SIGNATURE], NUMERIC, API_KEY.encode()],
+                         ids=["str", "nested", "list", "number", "bytes"])
+def test_a_validator_that_transforms_its_input_before_quoting_it_leaves_nothing(how, value):
+    f = TRANSFORMS[how]
+
+    class Transforming(BaseModel):
+        fee: float
+
+        @field_validator("fee", mode="before")
+        @classmethod
+        def check(cls, v):
+            raise ValueError(f"cannot use {f(v)} (from {type(v).__name__})")
+    with pytest.raises(ValidationError) as e:
+        Transforming(fee=value)
+    assert leaked(str(e.value)) or how == "slice" or isinstance(value, bytes), "precondition: pydantic's text carries the transformed input"
+    (d,) = validation_details(e.value)
+    assert d == {"loc": ["fee"], "type": "value_error", "msg": "rejected by a validator", "input_type": d["input_type"]}
+    for text in (json.dumps(d), validation_summary(e.value), _safe_error(e.value), *(json.dumps(x, default=str) for x in _failure(e.value))):
+        assert leaked(text) == [], text
+
+
+def test_secrets_in_a_custom_error_type_a_discriminator_tag_and_a_dict_key():
+    class Custom(BaseModel):
+        fee: float
+
+        @field_validator("fee", mode="before")
+        @classmethod
+        def check(cls, v):
+            raise PydanticCustomError(f"bad_{v}", "custom {secret}", {"secret": v})
+
+    class A(BaseModel):
+        kind: Literal["a"]
+
+    class B(BaseModel):
+        kind: Literal["b"]
+
+    class Tagged(BaseModel):
+        item: Annotated[Union[A, B], Field(discriminator="kind")]
+
+    class Keyed(BaseModel):
+        fee: dict[str, float]                 # a DEWAKO field name (kept) whose dict key is a secret (hidden)
+    errors = []
+    for build in (lambda: Custom(fee=SECRET), lambda: Tagged(item={"kind": TOKEN}), lambda: Keyed(fee={PASSWORD: "x"})):
+        with pytest.raises(ValidationError) as e:
+            build()
+        assert leaked(str(e.value)), "precondition"
+        errors.append(e.value)
+    c, t, k = (validation_details(x)[0] for x in errors)
+    assert c == {"loc": ["fee"], "type": "custom_error", "msg": "rejected by a custom validator", "input_type": "str"}
+    assert (t["type"], t["msg"]) == ("union_tag_invalid", "unknown variant") and t["loc"] == ["<key>"]   # not a DEWAKO field name
+    assert k["loc"] == ["fee", "<key>"] and k["type"] == "float_parsing"
+    for x in errors:
+        assert leaked(json.dumps(validation_details(x))) == [] and leaked(_safe_error(x)) == []
+
+
+def test_details_built_elsewhere_are_rechecked():
+    forged = [{"loc": ["fee", SECRET, 3], "type": f"x_{TOKEN}", "msg": PASSWORD, "input_type": API_KEY, "input": SIGNATURE}, "junk", None]
+    out = safe_details(forged)
+    assert out[0] == {"loc": ["fee", "<key>", 3], "type": "custom_error", "msg": "rejected by a custom validator", "input_type": "object"}
+    assert leaked(json.dumps(out)) == [] and len(out) == 3
+    from dewako.exchanges.base import InvalidExchangeResponse
+    forged_exc = InvalidExchangeResponse(f"get_order?sig={SIGNATURE}", {"exchange_order_id": SECRET, "apiKey": API_KEY}, forged)
+    text, evidence = _failure(forged_exc)                           # an adapter that built the exception by hand, carelessly
+    assert text.startswith("INVALID_RESPONSE (other): fee.<key>.3: custom_error: ")
+    assert evidence["order"] == {"exchange_order_id": {"withheld": "str"}, "other_fields_withheld": 1}
+    assert leaked(text) == [] and leaked(json.dumps(evidence)) == []
+
+
+class TransformingVenue(LeakyVenue):
+    """End to end: the adapter's model has a validator that writes an encoded copy of the input into its error message."""
+    def _answer(self, endpoint, o):
+        if self.bad and endpoint in self.endpoints:
+            how = TRANSFORMS[self.how]
+
+            class AdapterOrder(Order):
+                @field_validator("fee", mode="before")
+                @classmethod
+                def check(cls, v):
+                    raise ValueError(f"venue fee {how(v)} rejected")
+            return AdapterOrder.model_validate({**o.model_dump(), "fee": self.value})
+        return o
+
+
+@pytest.mark.parametrize("how", ["base64", "hex", "rot13", "json", "spaced"])
+def test_transformed_inputs_reach_no_table_or_log(how, caplog):
+    caplog.set_level(logging.DEBUG)
+    db = tmp_db()[0]
+    RiskStateStore(db).init_scope("LIVE", 100_000.0)
+    venue = TransformingVenue("fee", {"auth": [SECRET, {"pw": PASSWORD}], "n": NUMERIC}, "open")
+    venue.how = how
+    eng, safety = engine_for(db, venue)
+    eng.exchange_ids["fake"] = make_live_ready(db, safety)
+    run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    for _ in range(3):
+        run(eng.recover("LIVE"))
+    res = run(ReconciliationService(db, safety, eng).run("fake"))
+    assert res["findings"][0]["errors"] == ["fee: value_error: rejected by a validator"]
+    assert "ALERT: Incident ORDER_UNRESOLVED" in caplog.text
+    assert leaked(stored_text(db)) == [] and leaked(caplog.text) == []
+
+
+# ================================================================================================ order evidence: an explicit allowlist
+def test_order_evidence_keeps_only_values_that_pass_each_fields_check():
+    uid = str(uuid.UUID(int=7))
+    good = {"client_order_id": "DW" + "a" * 30, "exchange_order_id": "123456789", "symbol": "BTC/USDT", "side": "buy", "type": "MARKET",
+            "status": "filled", "quantity": "1.5", "filled": 0.5, "price": "100.25", "fee": True, "timestamp": "2026-12-14T06:00:00Z"}
+    assert order_evidence(good) == {**good, "side": "BUY", "status": "FILLED", "symbol": {"withheld": "str"}}
+    assert order_evidence({"exchange_order_id": uid})["exchange_order_id"] == uid
+    bad = {"client_order_id": API_KEY, "exchange_order_id": SECRET, "symbol": "FAKE" + "TOKEN", "side": TOKEN, "type": PASSWORD,
+           "status": {"s": SIGNATURE}, "quantity": SIGNATURE, "filled": [PASSWORD], "price": {"p": NUMERIC}, "fee": TOKEN.encode(),
+           "timestamp": f"2026-12-14 {SECRET}", "apiKey": API_KEY, "info": {"deep": [TOKEN]}}
+    out = order_evidence(bad)
+    assert out == {"client_order_id": {"withheld": "str"}, "exchange_order_id": {"withheld": "str"}, "symbol": {"withheld": "str"},
+                   "side": {"withheld": "str"}, "type": {"withheld": "str"}, "status": {"withheld": "dict"},
+                   "quantity": {"withheld": "str"}, "filled": {"withheld": "list"}, "price": {"withheld": "dict"},
+                   "fee": {"withheld": "bytes"}, "timestamp": {"withheld": "str"}, "other_fields_withheld": 2}
+    assert order_evidence(out) == out and order_evidence(order_evidence(good)) == order_evidence(good)     # idempotent
+    assert order_evidence(SECRET) == {"withheld": "str"} and order_evidence([API_KEY]) == {"withheld": "list"}
+    assert order_evidence({"price": float("nan"), "fee": NUMERIC, "quantity": "1e-3"}) == {"price": "nan", "fee": NUMERIC, "quantity": "1e-3"}
+    assert leaked(json.dumps(out)) == []
+
+
+def test_parse_order_keeps_no_value_outside_the_allowlist():
+    base = FakeLive()._order(_req()).model_dump()
+    fields = {**base, "exchange_order_id": SECRET, "client_order_id": API_KEY, "fee": True, "price": {"x": [TOKEN]},
+              "request": {"headers": {"X": PASSWORD}}, "commission": SIGNATURE}
+    with pytest.raises(Exception) as e:
+        parse_order(fields, operation="create_order")
+    ev = e.value.evidence
+    assert ev["exchange_order_id"] == ev["client_order_id"] == {"withheld": "str"} and ev["price"] == {"withheld": "dict"}
+    assert ev["fee"] is True and ev["other_fields_withheld"] == 2
+    assert leaked(json.dumps(ev, default=str)) == [] and leaked(str(e.value)) == []
+
+
+class AllowlistVenue(FakeLive):
+    """An adapter that maps a venue answer carrying secrets under ordinary fields into Order fields, through parse_order."""
+    def _fields(self, o):
+        return {**o.model_dump(), "exchange_order_id": SECRET, "fee": True, "price": {"sig": SIGNATURE}, "quantity": str(o.quantity),
+                "request": {"apiKey": API_KEY, "token": TOKEN, "password": PASSWORD, "n": NUMERIC}}
+
+    async def create_order(self, req):
+        self.create_calls += 1
+        o = self._order(req, OrderStatus.OPEN, filled=0)
+        self.store[req.client_order_id] = o
+        return parse_order(self._fields(o), operation="create_order")
+
+    async def get_order(self, symbol, order_id=None, client_order_id=None):
+        o = await super().get_order(symbol, order_id, client_order_id)
+        return parse_order(self._fields(o), operation="get_order")
+
+    async def get_open_orders(self, symbol=None):
+        return [parse_order(self._fields(o), operation="get_open_orders") for o in await super().get_open_orders(symbol)]
+
+
+def test_secrets_under_ordinary_answer_fields_reach_no_table_or_log(caplog):
+    caplog.set_level(logging.DEBUG)
+    db = tmp_db()[0]
+    RiskStateStore(db).init_scope("LIVE", 100_000.0)
+    venue = AllowlistVenue("ok")
+    eng, safety = engine_for(db, venue)
+    eng.exchange_ids["fake"] = make_live_ready(db, safety)
+    run(eng.execute(decision(qty=1.0, entry_price=FAKE_LIVE_ASK), bot_id="bot", environment="LIVE", exchange="fake"))
+    for _ in range(3):
+        run(eng.recover("LIVE"))
+    res = run(ReconciliationService(db, safety, eng).run("fake"))
+    (f,) = res["findings"]
+    assert f["response"]["order"]["exchange_order_id"] == {"withheld": "str"} and f["response"]["order"]["other_fields_withheld"] == 1
+    assert f["response"]["order"]["fee"] is True and f["response"]["order"]["quantity"] == "1.0"
+    with db.read() as c:
+        kept = json.loads(c.execute("SELECT exchange_response FROM order_events WHERE event_type='OUTCOME_UNKNOWN'").fetchone()[0])
+    assert kept["order"]["price"] == {"withheld": "dict"} and kept["order"]["client_order_id"].startswith("DW")
+    assert "ALERT: Incident ORDER_UNRESOLVED" in caplog.text
+    assert leaked(stored_text(db)) == [] and leaked(caplog.text) == []
+    assert tail(SECRET) not in stored_text(db)
+
+
+def test_reconciliation_rechecks_a_hand_built_invalid_response(caplog):
+    """An adapter that raises InvalidExchangeResponse itself, with raw values in the evidence, details and operation name."""
+    from dewako.exchanges.base import InvalidExchangeResponse
+    caplog.set_level(logging.DEBUG)
+
+    class Careless(FakeLive):
+        async def get_open_orders(self, symbol=None):
+            raise InvalidExchangeResponse(f"open?token={TOKEN}", {"exchange_order_id": SECRET, "price": PASSWORD, "info": API_KEY},
+                                          [{"loc": ["fee", SIGNATURE], "type": f"t_{SECRET}", "msg": PASSWORD, "input_type": TOKEN}])
+    db = tmp_db()[0]
+    RiskStateStore(db).init_scope("LIVE", 100_000.0)
+    eng, safety = engine_for(db, Careless("ok"))
+    eng.exchange_ids["fake"] = make_live_ready(db, safety)
+    res = run(ReconciliationService(db, safety, eng).run("fake"))
+    (f,) = res["findings"]
+    assert (f["type"], f["operation"]) == ("exchange_response_invalid", "other")
+    assert f["response"] == {"order": {"exchange_order_id": {"withheld": "str"}, "price": {"withheld": "str"}, "other_fields_withheld": 1},
+                             "validation_errors": [{"loc": ["fee", "<key>"], "type": "custom_error",
+                                                    "msg": "rejected by a custom validator", "input_type": "object"}]}
     assert leaked(stored_text(db)) == [] and leaked(caplog.text) == []
