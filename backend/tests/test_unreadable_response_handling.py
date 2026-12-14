@@ -21,7 +21,7 @@ from dewako.risk.state import RiskStateStore
 from dewako.safety.controller import LiveSwitch, NotAuthorized
 from hardening_helpers import ADMIN, FAKE_LIVE_ASK, FakeLive, decision, engine_for, make_live_ready, run, tmp_db
 
-SECRETS = ("LIVE-KEY-0123456789", "9f8e7d6c5b4a", "lk-0123456789")
+SECRETS = ("FAKE-KEY-0123456789", "FAKEsig9f8e7d", "FAKE-lk-0123456789")
 
 
 def setup(mode="ok"):
@@ -154,7 +154,7 @@ def test_the_unparsable_answer_is_kept_sanitised_in_order_events_and_audit(mode)
 
 
 def test_an_adapter_that_does_not_use_parse_order_still_leaves_evidence():
-    """A bare pydantic ValidationError (no raw answer available): the failing fields and their inputs are kept instead."""
+    """A bare pydantic ValidationError (no raw answer available): where and why it failed is kept, never the input value."""
     class Bare(FakeLive):
         async def create_order(self, req):
             self.store[req.client_order_id] = self._order(req)
@@ -168,7 +168,7 @@ def test_an_adapter_that_does_not_use_parse_order_still_leaves_evidence():
     (e,) = rows(db, "SELECT error, exchange_response FROM order_events WHERE event_type='OUTCOME_UNKNOWN'")
     assert e["error"].startswith("INVALID_RESPONSE: ")
     assert json.loads(e["exchange_response"]) == {"validation_errors": [
-        {"loc": ["fee"], "msg": "Value error, fee must be a number or null, not a boolean (True)", "input": True}]}
+        {"loc": ["fee"], "type": "value_error", "msg": "Value error, fee must be a number or null, not a boolean (True)", "input_type": "bool"}]}
 
 
 def test_sanitize_response_bounds_and_cleans_anything():
@@ -185,10 +185,10 @@ def test_sanitize_response_bounds_and_cleans_anything():
     assert sanitize_response(out, limit=10**9) == out                              # idempotent
     json.dumps(out, allow_nan=False)                                               # always strict JSON
     assert sanitize_response(raw) == out                                          # about 3 KB after the per-field limits: kept whole
-    big = {"apiKey": "LIVE-KEY-0123456789", "pages": ["y" * 1000] * 10}
+    big = {"apiKey": "FAKE-KEY-0123456789", "pages": ["y" * 1000] * 10}
     capped = sanitize_response(big)
     assert capped["truncated"] is True and capped["length"] > RESPONSE_EVIDENCE_LIMIT and len(capped["head"]) == RESPONSE_EVIDENCE_LIMIT
-    assert "LIVE-KEY" not in json.dumps(capped) and sanitize_response(capped) == capped
+    assert "FAKE-KEY" not in json.dumps(capped) and sanitize_response(capped) == capped
     assert sanitize_response(None) is None and sanitize_response(1.5) == 1.5 and not math.isnan(sanitize_response(0.0))
 
 

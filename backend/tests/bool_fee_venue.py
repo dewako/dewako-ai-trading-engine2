@@ -23,8 +23,8 @@ class BoolFeeExchange(FakeLive):
         return {"orderId": o.exchange_order_id, "clientOrderId": o.client_order_id, "symbol": o.symbol.replace("/", ""),
                 "side": o.side.value, "status": o.status.value, "origQty": str(o.quantity), "executedQty": str(o.filled),
                 "price": str(o.price), "commission": fee, "commissionAsset": "USDT",
-                "request": {"apiKey": "LIVE-KEY-0123456789", "url": "https://venue.test/api/v3/order?symbol=BTCUSDT&timestamp=1&signature=9f8e7d6c5b4a",
-                            "headers": {"X-MBX-APIKEY": "LIVE-KEY-0123456789"}, "listenKey": "lk-0123456789"}}
+                "request": {"apiKey": "FAKE-KEY-0123456789", "url": "https://venue.test/api/v3/order?symbol=BTCUSDT&timestamp=1&signature=FAKEsig9f8e7d",
+                            "headers": {"X-MBX-APIKEY": "FAKE-KEY-0123456789"}, "listenKey": "FAKE-lk-0123456789"}}
 
     def _respond(self, endpoint, o):
         fee = True if self.bool_fee else self.fee_of(o)

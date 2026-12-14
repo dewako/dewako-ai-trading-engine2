@@ -135,6 +135,46 @@ def sanitize_response(raw: Any, limit: int = RESPONSE_EVIDENCE_LIMIT) -> Any:
     return out
 
 
+def _input_strings(v: Any, depth: int = 0, out: Optional[set] = None) -> set:
+    """Every text form of an input's leaves (strings, numbers, bytes; inside dicts, lists and tuples), to be cut out of messages."""
+    out = set() if out is None else out
+    if depth > 6 or len(out) > 200:
+        return out
+    if isinstance(v, dict):
+        for k, x in v.items():
+            _input_strings(k, depth + 1, out)
+            _input_strings(x, depth + 1, out)
+    elif isinstance(v, (list, tuple, set, frozenset)):
+        for x in v:
+            _input_strings(x, depth + 1, out)
+    elif isinstance(v, (bytes, bytearray)):
+        out.update({bytes(v).decode("utf-8", "replace"), repr(bytes(v))})
+    elif v is not None and not isinstance(v, bool):
+        out.update({str(v), repr(v)})
+    return out
+
+
+def validation_details(e: ValidationError, limit: int = 10) -> list[dict]:
+    """What a validation failure can safely say: where (loc), what kind of error (type), pydantic's message with every text form of the
+    input cut out (a validator may echo its input) and redacted, and the input's Python type. The input value itself is never kept,
+    whatever field it sits under: a secret in `fee` is as secret as one in `apiKey`."""
+    out = []
+    for x in e.errors(include_url=False, include_context=False)[:limit]:
+        inp = x.get("input")
+        msg = str(x.get("msg", ""))
+        for t in sorted(_input_strings(inp), key=len, reverse=True):
+            if len(t) >= 4:
+                msg = msg.replace(t, "<input>")
+        out.append({"loc": [redact(str(p))[:100] for p in x.get("loc", ())], "type": str(x.get("type", ""))[:100],
+                    "msg": redact(msg)[:300], "input_type": type(inp).__name__})
+    return out
+
+
+def validation_summary(e: ValidationError, limit: int = 10) -> str:
+    """One line per error: 'loc: type: message', from validation_details (no input values)."""
+    return "; ".join(f"{'.'.join(d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in validation_details(e, limit))
+
+
 def parse_order(fields: Any, *, operation: str, raw: Any = None) -> Order:
     """How an adapter turns an exchange's order response into an Order: `fields` are the Order fields the adapter mapped from the
     exchange's answer, `raw` the answer itself (default: `fields`). If validation fails, InvalidExchangeResponse carries the sanitised
@@ -142,7 +182,7 @@ def parse_order(fields: Any, *, operation: str, raw: Any = None) -> Order:
     try:
         return Order.model_validate(fields)
     except ValidationError as e:
-        errors = [redact(f"{'.'.join(map(str, x['loc'])) or 'response'}: {x['msg']}")[:300] for x in e.errors()[:10]]
+        errors = [f"{'.'.join(d['loc']) or 'response'}: {d['msg']}"[:300] for d in validation_details(e)]
         raise InvalidExchangeResponse(operation, sanitize_response(fields if raw is None else raw), errors) from e
 
 

@@ -25,7 +25,7 @@ from typing import Optional
 from pydantic import ValidationError
 
 from dewako.exchanges.base import AccountBalance, ExchangeAdapter, InvalidExchangeResponse
-from dewako.exchanges.contract import redact, sanitize_response
+from dewako.exchanges.contract import redact, sanitize_response, validation_details
 from dewako.execution.engine import ExecutionEngine
 from dewako.execution.state_machine import OrderState as S
 from dewako.persistence.audit import AuditLog
@@ -79,8 +79,9 @@ class ReconciliationService:
                 if isinstance(e, InvalidExchangeResponse):
                     op, errors, evidence = e.operation, e.errors, sanitize_response(e.evidence)
                 else:
-                    op, errors = step, [f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:10]]
-                    evidence = sanitize_response([{"loc": list(x["loc"]), "msg": x["msg"], "input": x.get("input")} for x in e.errors()[:10]])
+                    op = step                           # where and why, never the input values
+                    errors = [f"{'.'.join(d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in validation_details(e)]
+                    evidence = sanitize_response({"validation_errors": validation_details(e)})
                 finding = {"type": "exchange_response_invalid", "operation": op, "detail": type(e).__name__,
                            "errors": [redact(x)[:300] for x in errors], "response": evidence}
             else:

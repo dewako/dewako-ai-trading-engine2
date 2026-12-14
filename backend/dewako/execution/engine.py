@@ -22,7 +22,8 @@ from pydantic import ValidationError
 from dewako.core.types import Order, OrderRequest, OrderStatus, OrderType, RiskDecision, Side, utcnow
 from dewako.exchanges.base import (ExchangeAdapter, ExchangeError, InsufficientBalance, InvalidOrder, NotConnected,
                                    InvalidExchangeResponse, NotImplementedForExchange, OrderNotFound, OrderOutcomeUnknown)
-from dewako.exchanges.contract import ORDER_ENVIRONMENTS_ENABLED, redact, refusals_for_submission, sanitize_response
+from dewako.exchanges.contract import (ORDER_ENVIRONMENTS_ENABLED, redact, refusals_for_submission, sanitize_response, validation_details,
+                                      validation_summary)
 from dewako.execution.order_store import OrderStore, StaleState
 from dewako.execution.positions import PositionError, PositionStore
 from dewako.execution.validation import (QuoteGuardConfig, QuoteGuardError, conservative_risk_price,
@@ -55,6 +56,8 @@ class _SendBlocked(Exception):
 
 
 def _safe_error(error: object) -> str:
+    if isinstance(error, ValidationError):      # str() of a ValidationError repeats every input value: never use it
+        return redact(f"{error.error_count()} validation error(s) for {error.title}: {validation_summary(error)}")[:500]
     return redact(str(error))[:500]
 
 
@@ -64,9 +67,8 @@ def _failure(e: BaseException) -> tuple[str, Optional[Any]]:
     may not have been reached) and has no response to keep."""
     if isinstance(e, InvalidExchangeResponse):
         return f"INVALID_RESPONSE ({e.operation}): {_safe_error('; '.join(e.errors))}", sanitize_response(e.evidence)
-    if isinstance(e, ValidationError):          # an adapter that parsed without contract.parse_order: keep what pydantic saw
-        return (f"INVALID_RESPONSE: {_safe_error(e)}",
-                sanitize_response({"validation_errors": [{"loc": list(x["loc"]), "msg": x["msg"], "input": x.get("input")} for x in e.errors()[:10]]}))
+    if isinstance(e, ValidationError):          # an adapter that parsed without contract.parse_order: where and why, never the input values
+        return f"INVALID_RESPONSE: {_safe_error(e)}", sanitize_response({"validation_errors": validation_details(e)})
     return f"{type(e).__name__}: {_safe_error(e)}", None
 
 
