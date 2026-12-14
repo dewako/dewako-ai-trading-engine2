@@ -30,7 +30,7 @@ class BoolFeeExchange(FakeLive):
                 "request": {"apiKey": "FAKE-KEY-0123456789", "url": "https://venue.test/api/v3/order?symbol=BTCUSDT&timestamp=1&signature=FAKEsig9f8e7d",
                             "headers": {"X-MBX-APIKEY": "FAKE-KEY-0123456789"}, "listenKey": "FAKE-lk-0123456789"}}
 
-    def _respond(self, endpoint, o):
+    def _respond(self, endpoint, o, known=None):
         fee = True if self.bool_fee else self.fee_of(o)
         self.responses.append((endpoint, o.client_order_id, fee))
         raw = self.raw_answer(o, fee)
@@ -39,7 +39,7 @@ class BoolFeeExchange(FakeLive):
         fields = {"exchange_order_id": raw["orderId"], "client_order_id": raw["clientOrderId"], "symbol": o.symbol, "side": raw["side"],
                   "type": o.type.value, "status": raw["status"], "quantity": raw["origQty"], "filled": raw["executedQty"],
                   "price": raw["price"], "fee": raw["commission"], "request": raw["request"]}
-        return parse_order(fields, operation=endpoint)
+        return parse_order(fields, operation=endpoint, exchange=self.name, known_exchange_order_id=known)
 
     async def create_order(self, req):
         self.create_calls += 1
@@ -53,7 +53,7 @@ class BoolFeeExchange(FakeLive):
         o = self.store.get(client_order_id)
         if o is None:
             raise OrderNotFound("no such order")
-        return self._respond("get_order", o)
+        return self._respond("get_order", o, known=order_id)
 
     async def get_open_orders(self, symbol=None):
         if self.get_fails:
