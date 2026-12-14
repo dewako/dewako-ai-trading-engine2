@@ -108,9 +108,12 @@ class LyingMeta(type):
 
 
 class LyingSeq(metaclass=LyingMeta):
-    """Claims (through its type) to be a list, and iterates like a details list."""
+    """Claims (through its type) to be a list, and iterates and slices like a details list."""
     def __iter__(self):
         return iter([{"loc": ["fee"], "type": "missing", "input_type": "str"}])
+
+    def __getitem__(self, item):
+        return [{"loc": ["fee"], "type": "missing", "input_type": "str"}]
 
 
 class Meta(type):
