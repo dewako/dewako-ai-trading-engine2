@@ -55,7 +55,8 @@ side, so a trade that won before fees but lost after them reset the loss streak.
   for the order, so the next valid total books exactly what is missing, once. An explicit 0 (or -0.0) is a real 0 (`REPORTED`). The
   position store refuses a fee that is not a finite number of at least 0 (a bool included), so a programming error cannot write one.
   A boolean fee never gets that far from a venue: the order model (`Order.fee`) rejects `true`/`false` with a validation error before
-  numeric conversion, so the response is not booked at all and the order goes to reconciliation (see PHASE5_STATUS, limitation 8).
+  numeric conversion, so the response is not booked at all and the order goes to reconciliation; once the venue's answer parses the
+  fill is booked from the venue exactly once (see PHASE5_STATUS, limitations 8 to 11).
   The ledger says how many such trades were later covered by a valid total of the same order and how many stay unknown.
 - `trades.fee_source` (migration 14) says what a fee is: `REPORTED` (a 0 is a real 0), `NOT_REPORTED` (booked as 0, real fee unknown),
   `INVALID_REPORT` (see above), `LEGACY` (fee 0 written before migration 13 although the paper wallet was charged), `ZERO_UNVERIFIED`
