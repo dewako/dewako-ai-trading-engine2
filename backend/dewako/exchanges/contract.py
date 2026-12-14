@@ -162,16 +162,17 @@ def _never_raises(fallback: Any):
     return wrap
 
 
-def _str_keyed(d: dict) -> tuple[dict, int]:
-    """A dict's entries whose keys are exact str, and how many other keys there were. dict.items() hands out the stored keys without
-    hashing or comparing them, and a new dict of exact-str keys never calls an adapter's __hash__ / __eq__."""
-    plain, other = {}, 0
+def _pick(d: dict, names: frozenset) -> tuple[dict, int]:
+    """Only the entries named in `names` (exact-str keys), and how many other keys there were, of any type. One pass over dict.items(),
+    which hands out the stored keys without hashing or comparing them; `k in names` hashes only an exact str. Nothing else is
+    copied, however many keys the dict has."""
+    found, other = {}, 0
     for k, v in dict.items(d):
-        if type(k) is str:
-            plain[k] = v
+        if type(k) is str and k in names:
+            found[k] = v
         else:
             other += 1
-    return plain, other
+    return found, other
 
 
 def _safe_error_type(t: Any) -> str:
@@ -211,17 +212,22 @@ def validation_details(e: ValidationError, limit: int = 10) -> list[dict]:
     return out
 
 
+_DETAIL_KEYS = frozenset({"loc", "type", "input_type"})
+LOC_MAX_PARTS = 20
+
+
 @_never_raises(list)
 def safe_details(details: Any, limit: int = 10) -> list[dict]:
     """Re-check details from anywhere (e.g. an adapter-built InvalidExchangeResponse) against the same allowlists. Only exact lists
     and tuples, exact-str keys and exact-type values are read; nothing an adapter supplied is hashed or compared."""
     out = []
-    for d in (list(details)[:limit] if type(details) is list or type(details) is tuple else []):
-        d = _str_keyed(d)[0] if isinstance(d, dict) else {}
+    # slicing an exact list or tuple copies only the references it keeps (never the whole sequence) and calls nothing on them
+    for d in (details[:limit] if type(details) is list or type(details) is tuple else ()):
+        d = _pick(d, _DETAIL_KEYS)[0] if isinstance(d, dict) else {}
         t = _safe_error_type(d.get("type"))
         it = d.get("input_type")
         loc = d.get("loc")
-        out.append({"loc": [_safe_loc(p) for p in (list(loc)[:20] if type(loc) is list or type(loc) is tuple else [])], "type": t,
+        out.append({"loc": [_safe_loc(p) for p in (loc[:LOC_MAX_PARTS] if type(loc) is list or type(loc) is tuple else ())], "type": t,
                     "msg": _safe_message(t), "input_type": it if type(it) is str and it in _TYPE_NAMES else "object"})
     return out
 
@@ -247,6 +253,7 @@ _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\
 
 
 _TYPE_NAMES = frozenset(_INPUT_TYPES.values()) | {"object"}
+_MISSING = object()
 ID_CHECKS = frozenset({"no_documented_format", "format_mismatch", "format_ok_unconfirmed", "differs_from_order"})
 
 
@@ -260,11 +267,19 @@ def _is_withheld(v: Any) -> bool:
     other keys, keys that are not exact str (hostile __hash__ / __eq__ included), values that are not exact str - is not a marker."""
     if not isinstance(v, dict):
         return False
-    plain, other = _str_keyed(v)
-    if other or type(plain.get("withheld")) is not str or plain["withheld"] not in _TYPE_NAMES:
+    withheld = id_check = _MISSING
+    for k, val in dict.items(v):              # stops at the first key a marker cannot have: a large dict costs nothing
+        if type(k) is not str:
+            return False
+        if k == "withheld":
+            withheld = val
+        elif k == "id_check":
+            id_check = val
+        else:
+            return False
+    if type(withheld) is not str or withheld not in _TYPE_NAMES:
         return False
-    extra = set(plain) - {"withheld"}
-    return not extra or (extra == {"id_check"} and type(plain["id_check"]) is str and plain["id_check"] in ID_CHECKS)
+    return id_check is _MISSING or (type(id_check) is str and id_check in ID_CHECKS)
 
 
 # Numeric evidence: a quantity, price or fee DEWAKO could plausibly see. Anything beyond these bounds is withheld, not stored: a
@@ -389,6 +404,9 @@ def _exchange_order_id(v: Any, exchange: Optional[str], known: Any) -> Any:
     return v if v == known else _withheld(v, id_check="differs_from_order")
 
 
+_EVIDENCE_KEYS = frozenset(ORDER_EVIDENCE_FIELDS) | {"other_fields_withheld"}
+
+
 @_never_raises(lambda: {"withheld": "object"})
 def order_evidence(x: Any, *, exchange: Optional[str] = None, known_exchange_order_id: Any = None) -> dict:
     """What may be kept of an order answer DEWAKO could not trust: the allowlisted Order fields whose value passes that field's check
@@ -402,18 +420,19 @@ def order_evidence(x: Any, *, exchange: Optional[str] = None, known_exchange_ord
             return _withheld(x)
     if not isinstance(x, dict):
         return _withheld(x)
-    x, odd_keys = _str_keyed(x)              # keys that are not exact str are never hashed or compared: only counted
+    # only the allowlisted fields (and a prior count) are taken; every other key, of any type, is only counted - never copied,
+    # hashed or compared
+    x, others = _pick(x, _EVIDENCE_KEYS)
+    prior = x.pop("other_fields_withheld", None)
     out: dict = {}
     for k, check in ORDER_EVIDENCE_FIELDS.items():
         if k in x:
             if _is_withheld(x[k]):
-                out[k] = dict(_str_keyed(x[k])[0])
+                out[k] = {mk: mv for mk, mv in dict.items(x[k])}     # one or two exact-str entries, as _is_withheld just checked
             elif k == "exchange_order_id":
                 out[k] = _exchange_order_id(x[k], exchange, known_exchange_order_id)
             else:
                 out[k] = check(x[k])
-    others = odd_keys + sum(1 for k in x if k not in ORDER_EVIDENCE_FIELDS and k != "other_fields_withheld")
-    prior = x.get("other_fields_withheld")
     others += prior if type(prior) is int and 0 <= prior < 10**6 else 0
     if others:
         out["other_fields_withheld"] = others
