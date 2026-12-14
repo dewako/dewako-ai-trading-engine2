@@ -63,6 +63,9 @@ Phase 2 stores candles with publication time and revisions, so `as_of` queries c
 Demo figures are simulated. Historical or simulated performance does not predict future results.
 
 
+## Status (2026-12-09)
+Phase 5 paper qualification: NOT ACCEPTED, not started; see `docs/PHASE5_STATUS.md`. Live trading is LOCKED.
+
 ## Status (2026-11-13, `main` = `9172eb2`; earlier status notes above describe their own phase)
 Phase 5.2 Stage 3 (3A + 3B) is merged. Live trading is LOCKED; readiness is NOT READY (`docs/LIVE_TRADING_READINESS.md`).
 CI: `ci.yml` (SQLite on 3.12/3.13, PostgreSQL 16, crash repeats, Windows, browser e2e against the real app, Docker test image,

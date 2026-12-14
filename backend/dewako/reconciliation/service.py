@@ -22,7 +22,10 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from dewako.exchanges.base import AccountBalance, ExchangeAdapter
+from pydantic import ValidationError
+
+from dewako.exchanges.base import AccountBalance, ExchangeAdapter, InvalidExchangeResponse
+from dewako.exchanges.contract import order_evidence, safe_details, safe_operation, validation_details
 from dewako.execution.engine import ExecutionEngine
 from dewako.execution.state_machine import OrderState as S
 from dewako.persistence.audit import AuditLog
@@ -58,15 +61,34 @@ class ReconciliationService:
         self.state.transition(scope, "RECONCILING", "run started", "reconciler", correlation_id)
         try:
             # 1. Settle our own unresolved orders by asking the exchange about each client id (read-only).
+            step = "reconcile_order"
             for o in self.engine.orders.in_states({S.SUBMITTING, S.UNKNOWN, S.RECONCILING}, environment):
                 if o["exchange"] == exchange:
                     await self.engine.reconcile_order(o["id"])
+            step = "get_open_orders"
             ex_open = await adapter.get_open_orders()
+            step = "get_positions"
             ex_pos = await adapter.get_positions()
+            step = "get_account_snapshot"
             ex_bal = await adapter.get_account_snapshot()
+            step = "get_fills"
             ex_fills = await adapter.get_fills() if adapter.capabilities().fill_history else None
         except Exception as e:
-            return self._finish(exchange, scope, started, "ERROR", [{"type": "exchange_unreachable", "detail": type(e).__name__}], correlation_id)
+            if isinstance(e, (InvalidExchangeResponse, ValidationError)):
+                # The exchange answered; DEWAKO could not read the answer. Not "unreachable": keep what it said (sanitised).
+                # where and why from allowlists only, never values the exchange sent
+                if isinstance(e, InvalidExchangeResponse):
+                    op, details = safe_operation(e.operation), safe_details(e.details)
+                    evidence = {"order": order_evidence(e.evidence, exchange=getattr(adapter, "name", None)), "validation_errors": details}
+                else:
+                    op, details = step, validation_details(e)
+                    evidence = {"validation_errors": details}
+                finding = {"type": "exchange_response_invalid", "operation": op, "detail": type(e).__name__,
+                           "errors": [f"{'.'.join(str(p) for p in d['loc']) or 'value'}: {d['type']}: {d['msg']}" for d in details],
+                           "response": evidence}
+            else:
+                finding = {"type": "exchange_unreachable", "operation": step, "detail": type(e).__name__}
+            return self._finish(exchange, scope, started, "ERROR", [finding], correlation_id)
 
         findings: list[dict] = []
         self._orders(exchange, environment, ex_open, findings)
@@ -74,10 +96,35 @@ class ReconciliationService:
         if ex_fills is not None:      # an adapter that cannot report fills is NOT compared and NOT assumed clean: see docs/EXCHANGE_ADAPTERS.md
             self._fills(exchange, environment, ex_fills, findings)
         taken = now_iso()
-        self._balances(exchange, environment, ex_bal, taken, findings)
+        behind = self._books_behind(exchange, environment, findings)
+        snapshot = (exchange, environment, ex_bal, taken)
+        if behind:
+            # Our books are known to lag the exchange (an order not yet settled, or fills the exchange has that we have not booked yet).
+            # Comparing balances now would report the lag itself as an unexplained change, and storing this snapshot as the baseline would
+            # make the later booking of those fills look unexplained in the next run. So: no comparison and no baseline this run; the next
+            # settled run compares against the last settled baseline, which still catches any change our fills do not explain.
+            self._balance_consistency(ex_bal, findings)
+            findings.append({"type": "balance_check_deferred", "reasons": behind,
+                             "exchange_balances": {b.asset: b.total for b in ex_bal}, "taken_at": taken,
+                             "detail": "our books lag the exchange; balances are compared once they have caught up"})
+            snapshot = None
+        else:
+            self._balances(exchange, environment, ex_bal, taken, findings)
         self._settle_orders_scope(correlation_id, environment)
-        return self._finish(exchange, scope, started, "MISMATCH" if findings else "OK", findings, correlation_id,
-                            snapshot=(exchange, environment, ex_bal, taken))
+        return self._finish(exchange, scope, started, "MISMATCH" if findings else "OK", findings, correlation_id, snapshot=snapshot)
+
+    def _books_behind(self, exchange: str, environment: str, findings: list) -> list[str]:
+        """Why DEWAKO's books are known to lag this exchange right now (empty: they are settled)."""
+        with self.db.read() as c:
+            ids = [r[0] for r in c.execute("SELECT id FROM orders WHERE environment=? AND exchange=? AND state IN ('SUBMITTING','UNKNOWN','RECONCILING') "
+                                           "ORDER BY id", (environment, exchange))]
+        why = [f"order {i} unresolved" for i in ids]
+        for f in findings:
+            if f["type"] == "fill_missing_locally":
+                why.append(f"order {f['order_id']}: exchange fills {f['exchange']} > booked {f['ours']}")
+            elif f["type"] == "order_quantity_mismatch" and f.get("field") == "filled" and f["exchange"] > f["ours"] + QTY_TOL:
+                why.append(f"order {f['order_id']}: exchange filled {f['exchange']} > booked {f['ours']}")
+        return why
 
     # ------------------------------------------------------------------ orders
     def _orders(self, exchange: str, environment: str, ex_open, findings: list) -> None:
@@ -178,10 +225,15 @@ class ReconciliationService:
         # Fields the adapter does not report are NOT compared and NOT invented (spot adapters report neither side nor average price).
 
     # ------------------------------------------------------------------ balances
-    def _balances(self, exchange: str, environment: str, ex_bal: list[AccountBalance], taken: str, findings: list) -> None:
+    @staticmethod
+    def _balance_consistency(ex_bal: list[AccountBalance], findings: list) -> None:
+        """The exchange's own figures must add up, whatever our books say."""
         for b in ex_bal:
             if abs(b.available + b.locked - b.total) > ABS_BAL_TOL or min(b.total, b.available, b.locked) < -ABS_BAL_TOL:
                 findings.append({"type": "balance_inconsistent", "asset": b.asset, "detail": "available + locked != total (or negative)"})
+
+    def _balances(self, exchange: str, environment: str, ex_bal: list[AccountBalance], taken: str, findings: list) -> None:
+        self._balance_consistency(ex_bal, findings)
         with self.db.read() as c:
             prev_rows = c.execute(
                 "SELECT s.* FROM account_snapshots s WHERE s.exchange=? AND s.environment=? AND s.source='EXCHANGE' AND s.taken_at="
@@ -254,7 +306,8 @@ class ReconciliationService:
                               (run_id, scope, f["type"], json.dumps({**f, "_key": k}, default=str), "OPEN", now_iso()))
             still_open = c.execute("SELECT COUNT(*) FROM reconciliation_findings WHERE scope=? AND status='OPEN'", (scope,)).fetchone()[0]
             if result == "ERROR":
-                new, why = "FAILED", "could not read the exchange"
+                new, why = "FAILED", ("the exchange answered with a response DEWAKO could not parse"
+                                      if any(f["type"] == "exchange_response_invalid" for f in findings) else "could not read the exchange")
             elif result == "OK" and still_open == 0:
                 new, why = "HEALTHY", "clean run"
             else:

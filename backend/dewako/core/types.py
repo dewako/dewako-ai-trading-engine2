@@ -9,7 +9,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 
 def utcnow() -> datetime:
@@ -123,6 +124,17 @@ class Order(BaseModel):
     status: OrderStatus
     timestamp: datetime = Field(default_factory=utcnow)
     fee: Optional[float] = None       # total fee for `filled`, in the quote currency; None = the venue did not report it (booked as 0)
+
+    @field_validator("fee", mode="before")
+    @classmethod
+    def _fee_is_not_a_bool(cls, v: object) -> object:
+        """Runs before pydantic's numeric conversion, which would turn true into 1.0 and false into 0.0: a venue that reports a boolean
+        has not reported a fee, and booking 1.0 (or a real-looking 0) for it would be inventing one. Numbers, numeric strings and None
+        go on to the normal float validation; negative, NaN and infinite totals are left to the engine, which books them as
+        INVALID_REPORT and audits them."""
+        if isinstance(v, bool):           # a named error type: evidence keeps its fixed message (contract.DEWAKO_ERROR_MESSAGES)
+            raise PydanticCustomError("fee_is_boolean", "fee must be a number or null, not a boolean ({value})", {"value": v})
+        return v
 
 
 class RiskDecision(BaseModel):

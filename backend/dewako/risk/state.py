@@ -76,6 +76,20 @@ class RiskStateStore:
             with self.db.tx() as c:
                 run(c)
 
+    def record_fee_adjustment(self, scope: str, amount: float, now: Optional[datetime] = None, conn=None) -> None:
+        """A fee the venue reported after the fill it belongs to (amount < 0 lowers realised P&L). Daily realised P&L only: the loss
+        streak already counted that trade and is not re-decided."""
+        now = now or utcnow()
+
+        def run(c):
+            self._roll(c, scope, now)
+            c.execute("UPDATE risk_state SET daily_realized_pnl=daily_realized_pnl+?, updated_at=? WHERE scope=?", (amount, now_iso(), scope))
+        if conn is not None:
+            run(conn)
+        else:
+            with self.db.tx() as c:
+                run(c)
+
     def context(self, scope: str, bot_id: str, environment: str, now: Optional[datetime] = None, symbol: Optional[str] = None) -> RiskContext:
         """Open-position figures cover the whole environment (every bot), because the limits are account-level; the loss streak and the
         last loss are this bot's own (bot_risk_state; a bot that never closed a trade has none).

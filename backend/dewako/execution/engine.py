@@ -15,12 +15,15 @@ import math
 import dataclasses
 import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
+
+from pydantic import ValidationError
 
 from dewako.core.types import Order, OrderRequest, OrderStatus, OrderType, RiskDecision, Side, utcnow
 from dewako.exchanges.base import (ExchangeAdapter, ExchangeError, InsufficientBalance, InvalidOrder, NotConnected,
-                                   NotImplementedForExchange, OrderNotFound, OrderOutcomeUnknown)
-from dewako.exchanges.contract import ORDER_ENVIRONMENTS_ENABLED, redact, refusals_for_submission
+                                   InvalidExchangeResponse, NotImplementedForExchange, OrderNotFound, OrderOutcomeUnknown)
+from dewako.exchanges.contract import (ORDER_ENVIRONMENTS_ENABLED, details_summary, order_evidence, redact, refusals_for_submission,
+                                      safe_details, safe_operation, validation_details, validation_summary)
 from dewako.execution.order_store import OrderStore, StaleState
 from dewako.execution.positions import PositionError, PositionStore
 from dewako.execution.validation import (QuoteGuardConfig, QuoteGuardError, conservative_risk_price,
@@ -53,7 +56,29 @@ class _SendBlocked(Exception):
 
 
 def _safe_error(error: object) -> str:
+    if isinstance(error, InvalidExchangeResponse):     # its parts are adapter-supplied: never their text
+        return "invalid response from the exchange"
+    if isinstance(error, ValidationError):      # str() of a ValidationError repeats every input value: never use it
+        return redact(f"{error.error_count()} validation error(s) for {error.title}: {validation_summary(error)}")[:500]
     return redact(str(error))[:500]
+
+
+def _ids(adapter: Any, o: dict) -> dict:
+    """What order_evidence needs to judge an exchange order id: the adapter (its documented id format) and the id already recorded."""
+    return {"exchange": getattr(adapter, "name", None), "known_exchange_order_id": o.get("exchange_order_id")}
+
+
+def _failure(e: BaseException, ids: Optional[dict] = None) -> tuple[str, Optional[Any]]:
+    """(error text for the order's events, sanitised response evidence or None). An answer the exchange DID send but that could not be
+    parsed is labelled INVALID_RESPONSE and its sanitised raw content is kept; any other failure keeps its exception name (the exchange
+    may not have been reached) and has no response to keep."""
+    if isinstance(e, InvalidExchangeResponse):  # re-checked: an adapter may have built it by hand
+        details = safe_details(e.details)
+        return (f"INVALID_RESPONSE ({safe_operation(e.operation)}): {details_summary(details)}"[:500],
+                {"order": order_evidence(e.evidence, **(ids or {})), "validation_errors": details})
+    if isinstance(e, ValidationError):          # an adapter that parsed without contract.parse_order: where and why, never the input values
+        return f"INVALID_RESPONSE: {_safe_error(e)}", {"validation_errors": validation_details(e)}
+    return f"{type(e).__name__}: {_safe_error(e)}", None
 
 
 @dataclass
@@ -88,6 +113,11 @@ def _valid(o: object, order: dict) -> Optional[str]:
         return "filled order quantity does not match the submitted quantity"
     return None
 
+
+
+def valid_fee(fee: object) -> bool:
+    """A venue's fee total is a real number, finite and >= 0. A bool is not one (Python counts True as 1)."""
+    return isinstance(fee, (int, float)) and not isinstance(fee, bool) and math.isfinite(fee) and fee >= 0
 
 class ExecutionEngine:
     def __init__(self, db: Database, safety: SafetyController, adapters: dict[str, ExchangeAdapter], *,
@@ -402,11 +432,13 @@ class ExecutionEngine:
             self.orders.transition(order_id, S.SUBMITTING, S.FAILED, "NOT_SENT", correlation_id=cid, error=reason)
             self._signal_status(o, "FAILED")
             return ExecResult("FAILED", order_id, S.FAILED.value, reason)
-        except Exception as e:  # timeout, 5xx, reset, a generic NotConnected (a drop mid-request is indistinguishable from "never sent"), anything unclassified: the order MAY exist
-            return await self._unknown(order_id, adapter, f"{type(e).__name__}: {_safe_error(e)}", risk_scope)
+        except Exception as e:  # timeout, 5xx, reset, a generic NotConnected (a drop mid-request is indistinguishable from "never sent"), an unparsable answer, anything unclassified: the order MAY exist
+            why, evidence = _failure(e, _ids(adapter, o))
+            return await self._unknown(order_id, adapter, why, risk_scope, evidence)
         bad = _valid(res, o)
         if bad:
-            return await self._unknown(order_id, adapter, f"malformed response: {bad}", risk_scope)
+            return await self._unknown(order_id, adapter, f"INVALID_RESPONSE (create_order): malformed response: {bad}", risk_scope,
+                                       {"order": order_evidence(res, **_ids(adapter, o))})
         self.orders.transition(order_id, S.SUBMITTING, S.SUBMITTED, "EXCHANGE_ACK", correlation_id=cid,
                                exchange_order_id=res.exchange_order_id)
         self.audit.record_safely("ORDER_SUBMITTED", "OK", cid, resource=f"order:{order_id}", metadata={"exchange_order_id": res.exchange_order_id})
@@ -477,11 +509,12 @@ class ExecutionEngine:
                                   metadata={"kind": kind}, conn=c)
         self.safety.alert(f"Incident {kind}: {detail}", correlation_id)
 
-    async def _unknown(self, order_id: int, adapter: ExchangeAdapter, why: str, risk_scope: str) -> ExecResult:
+    async def _unknown(self, order_id: int, adapter: ExchangeAdapter, why: str, risk_scope: str, evidence: Any = None) -> ExecResult:
         o = self.orders.get(order_id)
         cid = o["correlation_id"]
-        self.orders.transition(order_id, S(o["state"]), S.UNKNOWN, "OUTCOME_UNKNOWN", correlation_id=cid, error=why)
+        self.orders.transition(order_id, S(o["state"]), S.UNKNOWN, "OUTCOME_UNKNOWN", correlation_id=cid, error=why, exchange_response=evidence)
         self.audit.record_safely("ORDER_UNKNOWN", "UNKNOWN", cid, resource=f"order:{order_id}", metadata={"why": why})
+        self._invalid_response_evidence(order_id, cid, why, evidence)
         self.safety.set_reconciliation_required(True, f"order {order_id} outcome unknown", by="execution", correlation_id=cid)
         return await self.reconcile_order(order_id, adapter, risk_scope)
 
@@ -500,12 +533,30 @@ class ExecutionEngine:
             self.orders.transition(order_id, from_state, target, f"EXCHANGE_{res.status.value}", correlation_id=cid,
                                    exchange_order_id=res.exchange_order_id, filled=res.filled, avg_fill_price=res.price,
                                    exchange_response=res.model_dump(mode="json"), conn=c)
+            # res.fee is the order's TOTAL fee so far (cumulative), or None when the venue reports none. What is not booked yet belongs to
+            # this update: with new quantity it goes on the new trade row, without it (a late or corrected fee) onto the order's last
+            # trade. A repeated response books nothing; a total below what is booked is never "un-booked", only audited.
+            fee, fee_source, late_fee = 0.0, "NOT_REPORTED", 0.0
+            if res.fee is not None and not valid_fee(res.fee):
+                # a negative, NaN, infinite or non-numeric total (a bool included) is not a fee: the fill is booked, the fee is not, and it is audited
+                fee_source = "INVALID_REPORT"
+                self.audit.record("FEE_REPORT_INVALID", "WARNING", cid, resource=f"order:{order_id}",
+                                  metadata={"reported_total": repr(res.fee)}, conn=c)
+            elif res.fee is not None:
+                fee_source = "REPORTED"
+                booked = c.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE order_id=?", (order_id,)).fetchone()[0]
+                unbooked = res.fee - booked
+                if unbooked < -1e-9:
+                    self.audit.record("FEE_REPORT_DECREASED", "WARNING", cid, resource=f"order:{order_id}",
+                                      metadata={"reported_total": res.fee, "booked": booked}, conn=c)
+                elif delta > 0:
+                    fee = unbooked if unbooked > 0 else 0.0     # not max(): max(-0.0, 0.0) is -0.0
+                elif unbooked > 1e-9:
+                    late_fee = unbooked
             if delta > 0 and res.price:
-                fee = 0.0
-                if res.fee is not None:      # the venue reports the order's total fee; this fill's share is what is not booked yet
-                    booked = c.execute("SELECT COALESCE(SUM(fee),0) FROM trades WHERE order_id=?", (order_id,)).fetchone()[0]
-                    fee = max(res.fee - booked, 0.0)
-                pnl_info = self._apply_fill(c, o, delta, res.price, res.exchange_order_id or "", res.filled, adapter, fee)
+                pnl_info = self._apply_fill(c, o, delta, res.price, res.exchange_order_id or "", res.filled, adapter, fee, fee_source)
+            elif late_fee > 0:
+                self._apply_late_fee(c, o, late_fee, risk_scope)
             if target in (S.FILLED,):
                 c.execute("UPDATE signals SET status='EXECUTED' WHERE signal_id=(SELECT i.signal_id FROM execution_intents i WHERE i.id=?)", (o["intent_id"],))
                 self.audit.record("ORDER_FILLED", "OK", cid, resource=f"order:{order_id}", metadata={"filled": res.filled}, conn=c)
@@ -521,10 +572,34 @@ class ExecutionEngine:
             out = "EXECUTED"
         return ExecResult(out, order_id, target.value)
 
-    def _apply_fill(self, c, o: dict, delta: float, price: float, ex_oid: str, total_filled: float, adapter: ExchangeAdapter, fee: float = 0.0):
+    def _apply_late_fee(self, c, o: dict, amount: float, risk_scope: str) -> None:
+        """A fee reported after its fill (no new quantity). Added to the order's last trade row; an entry fee of a position still open
+        joins its entry_fees, any other is charged to realised P&L now (fees_charged and daily realised P&L follow). Audited."""
+        t = c.execute("SELECT id, position_id, side FROM trades WHERE order_id=? ORDER BY id DESC LIMIT 1", (o["id"],)).fetchone()
+        if t is None:
+            self.audit.record("FEE_WITHOUT_FILL", "WARNING", o["correlation_id"], resource=f"order:{o['id']}", metadata={"fee": amount}, conn=c)
+            return
+        c.execute("UPDATE trades SET fee=fee+?, fee_source='REPORTED' WHERE id=?", (amount, t["id"]))
+        p = c.execute("SELECT id, status, side FROM positions WHERE id=?", (t["position_id"],)).fetchone() if t["position_id"] else None
+        where = "no position"
+        if p is not None and p["status"] != "CLOSED" and p["side"] == t["side"]:
+            c.execute("UPDATE positions SET entry_fees=entry_fees+?, updated_at=? WHERE id=?", (amount, now_iso(), p["id"]))
+            where = "entry_fees"
+        elif p is not None:
+            c.execute("UPDATE positions SET realized_pnl=realized_pnl-?, fees_charged=fees_charged+?, updated_at=? WHERE id=?",
+                      (amount, amount, now_iso(), p["id"]))
+            self.risk_state.record_fee_adjustment(risk_scope, -amount, conn=c)
+            where = "realized_pnl"
+        self.audit.record("FEE_ADJUSTED", "OK", o["correlation_id"], resource=f"order:{o['id']}",
+                          metadata={"fee": amount, "trade": t["id"], "charged_to": where}, conn=c)
+
+    def _apply_fill(self, c, o: dict, delta: float, price: float, ex_oid: str, total_filled: float, adapter: ExchangeAdapter, fee: float = 0.0,
+                    fee_source: str = "NOT_REPORTED"):
         """Trade row (with its fee) + position + paper cash, in the caller's transaction. Returns (realized_pnl after fees or None, equity)."""
         pnl = None
         pid = None
+        # A paper venue charged pre-migration-13 entry fees at its own rate: that rate lets a LEGACY position be adopted (positions.py).
+        legacy_rate = getattr(adapter, "fee_rate", None) if o["exchange"] == "paper" else None
         if o["side"] == "BUY":
             lv = c.execute("SELECT s.stop_price, s.take_profit_price FROM signals s JOIN execution_intents i ON i.signal_id=s.signal_id "
                            "WHERE i.id=?", (o["intent_id"],)).fetchone()
@@ -532,7 +607,7 @@ class ExecutionEngine:
                 pid = self.positions.open_or_add(c, bot_id=o["bot_id"], exchange=o["exchange"], environment=o["environment"], symbol=o["symbol"],
                                                  side="BUY", quantity=delta, price=price, market_type=o["market_type"], order_id=o["id"],
                                                  correlation_id=o["correlation_id"], stop_loss=lv["stop_price"] if lv else None,
-                                                 take_profit=lv["take_profit_price"] if lv else None, fee=fee)
+                                                 take_profit=lv["take_profit_price"] if lv else None, fee=fee, legacy_fee_rate=legacy_rate)
             except PositionError as e:
                 # A real fill that cannot be turned into a PROTECTED position (for example no stop was recorded for the signal). No unprotected
                 # position is invented; the fill is kept as a trade row and a CRITICAL incident plus reconciliation require a human decision.
@@ -543,14 +618,15 @@ class ExecutionEngine:
             try:
                 pid, pnl, _ = self.positions.reduce(c, bot_id=o["bot_id"], exchange=o["exchange"], environment=o["environment"], symbol=o["symbol"],
                                                     quantity=delta, price=price, exchange_confirmed=True, order_id=o["id"],
-                                                    correlation_id=o["correlation_id"], fee=fee)
+                                                    correlation_id=o["correlation_id"], fee=fee, legacy_fee_rate=legacy_rate)
             except PositionError as e:
                 # The exchange reports a fill that the local books cannot apply. The fill is real, so it is recorded (trade row without a
                 # position); the divergence is surfaced after this transaction commits (incident + reconciliation), never raised.
                 pid, pnl = None, None
                 self._unapplied.append((o["id"], o["exchange"], o["environment"], f"{e}; fill {delta:g} @ {price:g}", o["correlation_id"]))
-        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,exchange_trade_id,correlation_id,created_at,position_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                  (o["id"], o["environment"], o["symbol"], o["side"], delta, price, fee, f"{ex_oid}:{total_filled:.10f}", o["correlation_id"], now_iso(), pid))
+        c.execute("INSERT INTO trades(order_id,environment,symbol,side,quantity,price,fee,fee_source,exchange_trade_id,correlation_id,created_at,position_id) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (o["id"], o["environment"], o["symbol"], o["side"], delta, price, fee, fee_source,
+                                                       f"{ex_oid}:{total_filled:.10f}", o["correlation_id"], now_iso(), pid))
         equity = None
         if o["environment"] == "PAPER" and hasattr(adapter, "cash"):
             c.execute("INSERT INTO paper_accounts(bot_id,cash,updated_at) VALUES (?,?,?) ON CONFLICT(bot_id) DO UPDATE SET cash=excluded.cash, updated_at=excluded.updated_at",
@@ -601,17 +677,27 @@ class ExecutionEngine:
             self._maybe_clear_reconciliation(cid)
             return ExecResult("FAILED", order_id, S.FAILED.value, "exchange confirmed the order was never accepted; a retry is now safe")
         except Exception as e:
+            why, evidence = _failure(e, _ids(adapter, o))
             self.orders.transition(order_id, st, S.RECONCILING, "RECONCILE_INCONCLUSIVE", actor="recovery", correlation_id=cid,
-                                   error=f"{type(e).__name__}: {_safe_error(e)}")
+                                   error=why, exchange_response=evidence)
+            self._invalid_response_evidence(order_id, cid, why, evidence)
             self._escalate_if_stuck(order_id, o)
-            return ExecResult("UNRESOLVED", order_id, S.RECONCILING.value, "could not confirm with the exchange yet")
+            return ExecResult("UNRESOLVED", order_id, S.RECONCILING.value,
+                              "the exchange's answer could not be parsed" if evidence is not None else "could not confirm with the exchange yet")
         bad = _valid(res, o)
         if bad or _MAP.get(res.status) is S.UNKNOWN:
-            self.orders.transition(order_id, st, S.RECONCILING, "RECONCILE_INCONCLUSIVE", actor="recovery", correlation_id=cid, error=bad or "status unknown")
+            self.orders.transition(order_id, st, S.RECONCILING, "RECONCILE_INCONCLUSIVE", actor="recovery", correlation_id=cid, error=bad or "status unknown",
+                                   exchange_response={"order": order_evidence(res, **_ids(adapter, o))})
             return ExecResult("UNRESOLVED", order_id, S.RECONCILING.value, bad or "exchange status unknown")
         r = self._apply_exchange_order(order_id, S.RECONCILING, res, scope, adapter)
         self._maybe_clear_reconciliation(cid)
         return r
+
+    def _invalid_response_evidence(self, order_id: int, cid: str, why: str, evidence: Any) -> None:
+        """A reachable exchange sent an answer DEWAKO could not parse: keep its sanitised content in the audit log as well."""
+        if evidence is not None:
+            self.audit.record_safely("EXCHANGE_RESPONSE_INVALID", "INVALID", cid, resource=f"order:{order_id}",
+                                     metadata={"error": why, "response": evidence})
 
     def _escalate_if_stuck(self, order_id: int, o: dict) -> None:
         with self.db.read() as c:
@@ -648,8 +734,10 @@ class ExecutionEngine:
         try:
             res = await adapter.cancel_order(o["symbol"], o["exchange_order_id"] or o["client_order_id"])
         except Exception as e:
+            why, evidence = _failure(e, _ids(adapter, o))
             self.orders.transition(order_id, S.CANCEL_REQUESTED, S.UNKNOWN, "CANCEL_OUTCOME_UNKNOWN", correlation_id=cid,
-                                   error=f"{type(e).__name__}: {_safe_error(e)}")
+                                   error=why, exchange_response=evidence)
+            self._invalid_response_evidence(order_id, cid, why, evidence)
             return await self.reconcile_order(order_id, adapter)
         if _valid(res, o) or res.status is not OrderStatus.CANCELLED:
             self.orders.transition(order_id, S.CANCEL_REQUESTED, S.UNKNOWN, "CANCEL_RESPONSE_UNTRUSTED", correlation_id=cid)
@@ -713,6 +801,16 @@ class ExecutionEngine:
                 out.append(ExecResult("UNRESOLVED", o["id"], S.UNKNOWN.value, "active order missing on the exchange"))
                 continue
             except Exception as e:
+                why, evidence = _failure(e, _ids(adapter, o))
+                if evidence is not None:     # the exchange answered, unreadably: as untrusted as a wrong answer (below), not "unreachable"
+                    self.orders.transition(o["id"], st, S.UNKNOWN, "SYNC_UNTRUSTED_RESPONSE", actor="recovery", correlation_id=cid,
+                                           error=why, exchange_response=evidence)
+                    self._invalid_response_evidence(o["id"], cid, why, evidence)
+                    self.safety.set_reconciliation_required(True, f"order {o['id']} sync response invalid", by="recovery", correlation_id=cid)
+                    self.open_incident("SYNC_RESPONSE_UNTRUSTED", f"order {o['id']}: {why[:200]}", scope=rsv.scope_of(o["environment"], o["exchange"]),
+                                       order_id=o["id"], correlation_id=cid)
+                    out.append(ExecResult("UNRESOLVED", o["id"], S.UNKNOWN.value, "the exchange's answer could not be parsed"))
+                    continue
                 log.warning("order %s could not be synced: %s", o["id"], type(e).__name__)
                 out.append(ExecResult("UNRESOLVED", o["id"], st.value, "could not reach the exchange; left unchanged"))
                 continue
