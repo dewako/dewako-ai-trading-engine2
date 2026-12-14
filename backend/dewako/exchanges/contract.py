@@ -214,15 +214,28 @@ def validation_details(e: ValidationError, limit: int = 10) -> list[dict]:
 
 _DETAIL_KEYS = frozenset({"loc", "type", "input_type"})
 LOC_MAX_PARTS = 20
+DETAILS_MAX = 10             # absolute: no caller-supplied limit can raise it
+
+
+def _details_limit(limit: Any) -> Optional[int]:
+    """An exact non-negative int, capped at DETAILS_MAX; None (rejected) for anything else - bool, negative, float, str, None, an int
+    subclass. Decided from the type and sign alone: nothing of the value is called, and no size of int can make it iterate."""
+    if type(limit) is not int or limit < 0:
+        return None
+    return limit if limit < DETAILS_MAX else DETAILS_MAX
 
 
 @_never_raises(list)
-def safe_details(details: Any, limit: int = 10) -> list[dict]:
+def safe_details(details: Any, limit: int = DETAILS_MAX) -> list[dict]:
     """Re-check details from anywhere (e.g. an adapter-built InvalidExchangeResponse) against the same allowlists. Only exact lists
-    and tuples, exact-str keys and exact-type values are read; nothing an adapter supplied is hashed or compared."""
+    and tuples, exact-str keys and exact-type values are read; nothing an adapter supplied is hashed or compared. At most
+    DETAILS_MAX details whatever `limit` says; a `limit` that is not an exact non-negative int is rejected: no details."""
+    n = _details_limit(limit)
+    if n is None:
+        return []
     out = []
     # slicing an exact list or tuple copies only the references it keeps (never the whole sequence) and calls nothing on them
-    for d in (details[:limit] if type(details) is list or type(details) is tuple else ()):
+    for d in (details[:n] if type(details) is list or type(details) is tuple else ()):
         d = _pick(d, _DETAIL_KEYS)[0] if isinstance(d, dict) else {}
         t = _safe_error_type(d.get("type"))
         it = d.get("input_type")

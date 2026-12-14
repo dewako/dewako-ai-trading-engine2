@@ -11,7 +11,7 @@ import tracemalloc
 import pytest
 
 import secret_scan as S
-from dewako.exchanges.contract import LOC_MAX_PARTS, _is_withheld, order_evidence, safe_details
+from dewako.exchanges.contract import DETAILS_MAX, LOC_MAX_PARTS, _is_withheld, order_evidence, safe_details
 from hardening_helpers import tmp_db
 
 BIG = 1_000_000
@@ -63,6 +63,44 @@ def test_safe_details_reads_only_its_three_keys_from_a_huge_dict():
     out, peak = peak_bytes(safe_details, [d])
     assert out == [{"loc": ["fee"], "type": "missing", "msg": "field required", "input_type": "str"}]
     assert peak < 64 * KB, peak                                  # copying every str key would be tens of MB
+
+
+# ------------------------------------------------------------------------------------------------ the limit (owner review, 14 Dec)
+ONE = {"loc": ["fee"], "type": "missing", "input_type": "str"}
+
+
+class HostileInt(int):
+    """An int subclass whose comparisons and index raise: it must be rejected by its type, without any of them being called."""
+    def __lt__(self, other):
+        raise RuntimeError(S.TOKEN)
+
+    __le__ = __gt__ = __ge__ = __lt__
+
+    def __index__(self):
+        raise RuntimeError(S.TOKEN)
+
+
+@pytest.mark.parametrize("limit, want", [
+    (-1, 0), (0, 0), (1, 1), (10, 10), (11, 10), (10**1000, 10),              # exact non-negative ints, capped at 10
+    (True, 0), (False, 0), (1.5, 0), ("10", 0), (None, 0),                     # anything else: rejected
+    (-(10**1000), 0), (float("inf"), 0), (float("nan"), 0), (b"10", 0), ([10], 0), (HostileInt(5), 0),
+], ids=lambda v: type(v).__name__ if not isinstance(v, int) or isinstance(v, bool) or abs(v) > 100 else str(v))
+@pytest.mark.parametrize("seq", [list, tuple])
+def test_safe_details_limit(limit, want, seq):
+    out = safe_details(seq([ONE] * 50), limit=limit)
+    assert len(out) == want and all(d == {"loc": ["fee"], "type": "missing", "msg": "field required", "input_type": "str"} for d in out)
+
+
+def test_safe_details_has_an_absolute_maximum():
+    assert DETAILS_MAX == 10 and len(safe_details([ONE] * 50)) == 10 and len(safe_details([ONE] * 3)) == 3
+    assert len(safe_details([ONE] * 50, limit=10**1000)) == 10
+
+
+@pytest.mark.parametrize("limit", [10**1000, -(10**1000), True, None, 1.5, "10", HostileInt(5)])
+def test_a_malformed_limit_costs_nothing_on_a_huge_sequence(limit):
+    details = [ONE] * BIG
+    out, peak = peak_bytes(safe_details, details, limit=limit)
+    assert len(out) in (0, 10) and peak < 64 * KB, peak
 
 
 # ================================================================================================ 2. order_evidence and markers
