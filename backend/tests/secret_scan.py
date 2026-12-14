@@ -6,8 +6,8 @@ import json
 import urllib.parse
 
 API_KEY = "FAKE-apikey-AKIA0000EXAMPLE9"
-SECRET = "FAKE-secret-sk_live_FAKE51HxQpLEAK"     # FAKE inside the part a Stripe-key rule matches
-SIGNATURE = "FAKE-signature-9f8e7d6c5b4a3210"
+SECRET = "FAKE-secret-sk_live_FAKEq7Rm3TzWvN"     # FAKE inside the part a Stripe-key rule matches
+SIGNATURE = "FAKE-signature-3c1a5e7b2d4f6a80"
 TOKEN = "FAKE-token-eyJhbGciOiJIUzI1NiJ9"
 PASSWORD = "FAKE-password-hunter2hunter2"
 NUMERIC = 987654321123456                                  # a non-string value that must not appear either

@@ -20,7 +20,7 @@ from dewako.risk.state import RiskStateStore
 from dewako.safety.controller import LiveSwitch, NotAuthorized
 from hardening_helpers import ADMIN, FAKE_LIVE_ASK, FakeLive, decision, engine_for, make_live_ready, run, tmp_db
 
-SECRETS = ("FAKE-KEY-0123456789", "FAKEsig9f8e7d", "FAKE-lk-0123456789")
+SECRETS = ("FAKE-KEY-mN4pR8tV2w", "FAKEsigQ2rT6y", "FAKE-listen-Hb7Kd3Jw")
 
 
 def setup(mode="ok"):
