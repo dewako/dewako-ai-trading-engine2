@@ -32,14 +32,34 @@ def _fragments(form: str, size: int) -> set:
 
 
 # Any 8 characters of any form of the random part, or any 10 characters of the whole secret that reach into it: a partial or
-# truncated copy is a leak too.
-_FORMS = {s: set().union(*(_fragments(v.strip("\"'"), 8) for v in variants(tail(s)))) for s in SECRETS}
-_PLAIN = {s: {f for f in _fragments(s, 10) if len(f) - len(s) + len(tail(s)) >= 4 or f in _fragments(tail(s), 10)} for s in SECRETS}
+# truncated copy is a leak too. EXCEPT fragments made only of hex digits (digits-only included): those must be at least
+# HEX_FRAGMENT characters. The database holds thousands of random hex characters (audit hashes, event and correlation ids), and an
+# 8-character hex fragment matched one of them by chance about 2 times in 10,000 database scans (measured: 3,361 hex windows
+# against 277 hex fragments), which is how a docker CI job failed once on 14 Dec and passed on re-run. 12 characters puts that at
+# about 3 in a billion. The cost: a partial hex- or digit-encoded copy shorter than 12 characters is not detected.
+HEX_FRAGMENT = 12
+_HEX = set("0123456789abcdefABCDEF")
+
+
+def _scan_fragments(form: str, size: int) -> set:
+    return {f for f in _fragments(form, size) if not set(f) <= _HEX} | {f for f in _fragments(form, max(size, HEX_FRAGMENT)) if set(f) <= _HEX}
+
+
+_FORMS = {s: set().union(*(_scan_fragments(v.strip("\"'"), 8) for v in variants(tail(s)))) for s in SECRETS}
+_PLAIN = {s: {f for f in _scan_fragments(s, 10) if len(f) - len(s) + len(tail(s)) >= 4 or f in _fragments(tail(s), len(f))} for s in SECRETS}
 
 
 def leaked(text: str) -> list:
-    """Which secrets have any fragment, in any form, in `text`."""
-    return [s for s in SECRETS if any(f in text for f in _PLAIN[s] | _FORMS[s] if len(set(f) - {" ", "-", ","}) > 3)]
+    """For each secret with any fragment, in any form, in `text`: which secret, the fragment, and the text around it (so a failure
+    can be diagnosed from the test output alone). Empty when nothing matched."""
+    out = []
+    for s in SECRETS:
+        for f in sorted(_PLAIN[s] | _FORMS[s]):
+            if len(set(f) - {" ", "-", ","}) > 3 and f in text:
+                i = text.index(f)
+                out.append(f"{s[:12]}...: fragment {f!r} at {i}: ...{text[max(0, i - 60):i + len(f) + 60]!r}...")
+                break
+    return out
 
 
 def stored_text(db) -> str:
