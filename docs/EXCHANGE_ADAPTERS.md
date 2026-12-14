@@ -1,6 +1,6 @@
 # Exchange adapters
 
-Contract: `exchanges/base.py` (async). Used by the engine: `create_order`, `get_order(client_order_id=)`, `cancel_order`, `get_open_orders`, `get_positions`, `get_balance`, `get_markets`, `get_api_permissions`. `OrderNotFound` means the exchange positively has no such order; `OrderOutcomeUnknown` means the result is unknown; `NotImplementedForExchange` means not built.
+Contract: `exchanges/base.py` (async). Used by the engine: `create_order`, `get_order(client_order_id=)`, `cancel_order`, `get_open_orders`, `get_positions`, `get_balance`, `get_markets`, `get_api_permissions`. `OrderNotFound` means the exchange positively has no such order; `OrderOutcomeUnknown` means the result is unknown; `NotImplementedForExchange` means not built. Order answers are parsed with `contract.parse_order(fields, operation=..., raw=<the exchange's JSON>)`: an answer that fails validation raises `InvalidExchangeResponse` (the exchange was reached; what it said is unknown) carrying the sanitised raw answer as evidence. It is never final: the engine treats the outcome as unknown and reconciles.
 
 ## Capability matrix (truthful; "verified" means executed against the real service, which has not happened for any row)
 

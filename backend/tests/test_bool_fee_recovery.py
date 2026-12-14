@@ -171,13 +171,13 @@ def test_a_crash_while_booking_the_recovered_fill_leaves_nothing_half_done(monke
 
 
 def test_a_reconciliation_run_while_unreadable_keeps_trading_blocked_until_people_act():
-    """A full reconciliation during the bad period sees the venue's fill (fill_missing_locally, position_unexpected, ...): findings
-    only a human may resolve. After recovery the books match the venue exactly, but trading stays blocked until an ADMIN has resolved
-    every finding in writing, a clean run follows, the incident is closed and live is re-enabled."""
+    """A full reconciliation during the bad period sees the venue's fill (fill_missing_locally, position_unexpected): the balance
+    comparison is deferred (books behind), not reported. After recovery the books match the venue exactly and the next run is clean; the
+    one finding that was true during the period (fill_missing_locally, human-only) waits for an ADMIN; then the incident and live."""
     db, venue, eng, safety, r = setup("ok")
     bad = run(ReconciliationService(db, safety, eng).run("fake"))
-    types = {f["type"] for f in bad["findings"]}
-    assert {"unresolved_order", "fill_missing_locally", "position_unexpected"} <= types
+    assert sorted(f["type"] for f in bad["findings"]) == ["balance_check_deferred", "fill_missing_locally", "position_unexpected",
+                                                         "unresolved_order"]
     assert [f["exchange"] for f in bad["findings"] if f["type"] == "fill_missing_locally"] == [1.0]   # the venue's quantity, on record
     assert safety.live_switch() is LiveSwitch.BLOCKED
     venue.bool_fee = False
@@ -186,14 +186,13 @@ def test_a_reconciliation_run_while_unreadable_keeps_trading_blocked_until_peopl
     assert trades(db) == [(1.0, 100.0, 0.1, "REPORTED")]
     assert_books_match_venue(db, venue)
     rec = ReconciliationService(db, safety, eng)
-    for attempt in range(3):
-        res = run(rec.run("fake"))
-        if res["state"] == "HEALTHY":
-            break
-        assert next_order(eng, f"blocked-{attempt}").outcome == "BLOCKED"
-        for f in rec.open_findings("exchange:fake"):
-            rec.resolve_finding(f["id"], ADMIN, "checked on the venue: the order filled once and is now booked once")
-    assert res["state"] == "HEALTHY" and trades(db) == [(1.0, 100.0, 0.1, "REPORTED")]
+    res = run(rec.run("fake"))
+    assert (res["result"], res["findings"], res["state"]) == ("OK", [], "RECONCILIATION_REQUIRED")      # one human-only finding open
+    assert next_order(eng, "blocked").outcome == "BLOCKED"
+    (f,) = rec.open_findings("exchange:fake")
+    assert f["finding_type"] == "fill_missing_locally"
+    rec.resolve_finding(f["id"], ADMIN, "checked on the venue: the order filled once and is now booked once")
+    assert run(rec.run("fake"))["state"] == "HEALTHY" and trades(db) == [(1.0, 100.0, 0.1, "REPORTED")]
     assert next_order(eng, "incident").outcome == "BLOCKED"
     for inc in rows(db, "SELECT id FROM incidents WHERE status='OPEN'"):
         safety.resolve_incident(inc["id"], ADMIN, "venue answered with a boolean fee; fill confirmed and booked once")

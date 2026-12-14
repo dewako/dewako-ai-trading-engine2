@@ -15,12 +15,14 @@ import math
 import dataclasses
 import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
+
+from pydantic import ValidationError
 
 from dewako.core.types import Order, OrderRequest, OrderStatus, OrderType, RiskDecision, Side, utcnow
 from dewako.exchanges.base import (ExchangeAdapter, ExchangeError, InsufficientBalance, InvalidOrder, NotConnected,
-                                   NotImplementedForExchange, OrderNotFound, OrderOutcomeUnknown)
-from dewako.exchanges.contract import ORDER_ENVIRONMENTS_ENABLED, redact, refusals_for_submission
+                                   InvalidExchangeResponse, NotImplementedForExchange, OrderNotFound, OrderOutcomeUnknown)
+from dewako.exchanges.contract import ORDER_ENVIRONMENTS_ENABLED, redact, refusals_for_submission, sanitize_response
 from dewako.execution.order_store import OrderStore, StaleState
 from dewako.execution.positions import PositionError, PositionStore
 from dewako.execution.validation import (QuoteGuardConfig, QuoteGuardError, conservative_risk_price,
@@ -54,6 +56,18 @@ class _SendBlocked(Exception):
 
 def _safe_error(error: object) -> str:
     return redact(str(error))[:500]
+
+
+def _failure(e: BaseException) -> tuple[str, Optional[Any]]:
+    """(error text for the order's events, sanitised response evidence or None). An answer the exchange DID send but that could not be
+    parsed is labelled INVALID_RESPONSE and its sanitised raw content is kept; any other failure keeps its exception name (the exchange
+    may not have been reached) and has no response to keep."""
+    if isinstance(e, InvalidExchangeResponse):
+        return f"INVALID_RESPONSE ({e.operation}): {_safe_error('; '.join(e.errors))}", sanitize_response(e.evidence)
+    if isinstance(e, ValidationError):          # an adapter that parsed without contract.parse_order: keep what pydantic saw
+        return (f"INVALID_RESPONSE: {_safe_error(e)}",
+                sanitize_response({"validation_errors": [{"loc": list(x["loc"]), "msg": x["msg"], "input": x.get("input")} for x in e.errors()[:10]]}))
+    return f"{type(e).__name__}: {_safe_error(e)}", None
 
 
 @dataclass
@@ -407,11 +421,13 @@ class ExecutionEngine:
             self.orders.transition(order_id, S.SUBMITTING, S.FAILED, "NOT_SENT", correlation_id=cid, error=reason)
             self._signal_status(o, "FAILED")
             return ExecResult("FAILED", order_id, S.FAILED.value, reason)
-        except Exception as e:  # timeout, 5xx, reset, a generic NotConnected (a drop mid-request is indistinguishable from "never sent"), anything unclassified: the order MAY exist
-            return await self._unknown(order_id, adapter, f"{type(e).__name__}: {_safe_error(e)}", risk_scope)
+        except Exception as e:  # timeout, 5xx, reset, a generic NotConnected (a drop mid-request is indistinguishable from "never sent"), an unparsable answer, anything unclassified: the order MAY exist
+            why, evidence = _failure(e)
+            return await self._unknown(order_id, adapter, why, risk_scope, evidence)
         bad = _valid(res, o)
         if bad:
-            return await self._unknown(order_id, adapter, f"malformed response: {bad}", risk_scope)
+            return await self._unknown(order_id, adapter, f"INVALID_RESPONSE (create_order): malformed response: {bad}", risk_scope,
+                                       sanitize_response(res))
         self.orders.transition(order_id, S.SUBMITTING, S.SUBMITTED, "EXCHANGE_ACK", correlation_id=cid,
                                exchange_order_id=res.exchange_order_id)
         self.audit.record_safely("ORDER_SUBMITTED", "OK", cid, resource=f"order:{order_id}", metadata={"exchange_order_id": res.exchange_order_id})
@@ -482,11 +498,12 @@ class ExecutionEngine:
                                   metadata={"kind": kind}, conn=c)
         self.safety.alert(f"Incident {kind}: {detail}", correlation_id)
 
-    async def _unknown(self, order_id: int, adapter: ExchangeAdapter, why: str, risk_scope: str) -> ExecResult:
+    async def _unknown(self, order_id: int, adapter: ExchangeAdapter, why: str, risk_scope: str, evidence: Any = None) -> ExecResult:
         o = self.orders.get(order_id)
         cid = o["correlation_id"]
-        self.orders.transition(order_id, S(o["state"]), S.UNKNOWN, "OUTCOME_UNKNOWN", correlation_id=cid, error=why)
+        self.orders.transition(order_id, S(o["state"]), S.UNKNOWN, "OUTCOME_UNKNOWN", correlation_id=cid, error=why, exchange_response=evidence)
         self.audit.record_safely("ORDER_UNKNOWN", "UNKNOWN", cid, resource=f"order:{order_id}", metadata={"why": why})
+        self._invalid_response_evidence(order_id, cid, why, evidence)
         self.safety.set_reconciliation_required(True, f"order {order_id} outcome unknown", by="execution", correlation_id=cid)
         return await self.reconcile_order(order_id, adapter, risk_scope)
 
@@ -649,17 +666,27 @@ class ExecutionEngine:
             self._maybe_clear_reconciliation(cid)
             return ExecResult("FAILED", order_id, S.FAILED.value, "exchange confirmed the order was never accepted; a retry is now safe")
         except Exception as e:
+            why, evidence = _failure(e)
             self.orders.transition(order_id, st, S.RECONCILING, "RECONCILE_INCONCLUSIVE", actor="recovery", correlation_id=cid,
-                                   error=f"{type(e).__name__}: {_safe_error(e)}")
+                                   error=why, exchange_response=evidence)
+            self._invalid_response_evidence(order_id, cid, why, evidence)
             self._escalate_if_stuck(order_id, o)
-            return ExecResult("UNRESOLVED", order_id, S.RECONCILING.value, "could not confirm with the exchange yet")
+            return ExecResult("UNRESOLVED", order_id, S.RECONCILING.value,
+                              "the exchange's answer could not be parsed" if evidence is not None else "could not confirm with the exchange yet")
         bad = _valid(res, o)
         if bad or _MAP.get(res.status) is S.UNKNOWN:
-            self.orders.transition(order_id, st, S.RECONCILING, "RECONCILE_INCONCLUSIVE", actor="recovery", correlation_id=cid, error=bad or "status unknown")
+            self.orders.transition(order_id, st, S.RECONCILING, "RECONCILE_INCONCLUSIVE", actor="recovery", correlation_id=cid, error=bad or "status unknown",
+                                   exchange_response=sanitize_response(res))
             return ExecResult("UNRESOLVED", order_id, S.RECONCILING.value, bad or "exchange status unknown")
         r = self._apply_exchange_order(order_id, S.RECONCILING, res, scope, adapter)
         self._maybe_clear_reconciliation(cid)
         return r
+
+    def _invalid_response_evidence(self, order_id: int, cid: str, why: str, evidence: Any) -> None:
+        """A reachable exchange sent an answer DEWAKO could not parse: keep its sanitised content in the audit log as well."""
+        if evidence is not None:
+            self.audit.record_safely("EXCHANGE_RESPONSE_INVALID", "INVALID", cid, resource=f"order:{order_id}",
+                                     metadata={"error": why, "response": evidence})
 
     def _escalate_if_stuck(self, order_id: int, o: dict) -> None:
         with self.db.read() as c:
@@ -696,8 +723,10 @@ class ExecutionEngine:
         try:
             res = await adapter.cancel_order(o["symbol"], o["exchange_order_id"] or o["client_order_id"])
         except Exception as e:
+            why, evidence = _failure(e)
             self.orders.transition(order_id, S.CANCEL_REQUESTED, S.UNKNOWN, "CANCEL_OUTCOME_UNKNOWN", correlation_id=cid,
-                                   error=f"{type(e).__name__}: {_safe_error(e)}")
+                                   error=why, exchange_response=evidence)
+            self._invalid_response_evidence(order_id, cid, why, evidence)
             return await self.reconcile_order(order_id, adapter)
         if _valid(res, o) or res.status is not OrderStatus.CANCELLED:
             self.orders.transition(order_id, S.CANCEL_REQUESTED, S.UNKNOWN, "CANCEL_RESPONSE_UNTRUSTED", correlation_id=cid)
@@ -761,6 +790,16 @@ class ExecutionEngine:
                 out.append(ExecResult("UNRESOLVED", o["id"], S.UNKNOWN.value, "active order missing on the exchange"))
                 continue
             except Exception as e:
+                why, evidence = _failure(e)
+                if evidence is not None:     # the exchange answered, unreadably: as untrusted as a wrong answer (below), not "unreachable"
+                    self.orders.transition(o["id"], st, S.UNKNOWN, "SYNC_UNTRUSTED_RESPONSE", actor="recovery", correlation_id=cid,
+                                           error=why, exchange_response=evidence)
+                    self._invalid_response_evidence(o["id"], cid, why, evidence)
+                    self.safety.set_reconciliation_required(True, f"order {o['id']} sync response invalid", by="recovery", correlation_id=cid)
+                    self.open_incident("SYNC_RESPONSE_UNTRUSTED", f"order {o['id']}: {why[:200]}", scope=rsv.scope_of(o["environment"], o["exchange"]),
+                                       order_id=o["id"], correlation_id=cid)
+                    out.append(ExecResult("UNRESOLVED", o["id"], S.UNKNOWN.value, "the exchange's answer could not be parsed"))
+                    continue
                 log.warning("order %s could not be synced: %s", o["id"], type(e).__name__)
                 out.append(ExecResult("UNRESOLVED", o["id"], st.value, "could not reach the exchange; left unchanged"))
                 continue
