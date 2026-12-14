@@ -174,7 +174,7 @@ def test_an_adapter_that_does_not_use_parse_order_still_leaves_evidence():
 # ================================================================================================ 3. labels
 def test_classification_of_an_invalid_response():
     with pytest.raises(InvalidExchangeResponse) as e:
-        parse_order({"fee": True, "apiKey": "x"}, operation="create_order")
+        parse_order({"fee": True, "apiKey": "x"}, operation="create_order", exchange="fake")
     assert e.value.operation == "create_order" and e.value.evidence == {"fee": {"withheld": "bool"}, "other_fields_withheld": 1}
     assert e.value.evidence == order_evidence(e.value.evidence)
     assert classify_error(e.value) == "INVALID_RESPONSE"

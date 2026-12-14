@@ -317,7 +317,8 @@ def test_order_evidence_keeps_only_values_that_pass_each_fields_check():
     good = {"client_order_id": "DW" + "a" * 30, "exchange_order_id": "P42", "symbol": "BTC/USDT", "side": "buy", "type": "MARKET",
             "status": "filled", "quantity": "1.5", "filled": 0.5, "price": "100.25", "fee": "0.1", "timestamp": "2026-12-14T06:00:00Z"}
     assert order_evidence(good, exchange="paper", known_exchange_order_id="P42") == {**good, "side": "BUY", "status": "FILLED",
-                                                                                      "symbol": {"withheld": "str"}}
+                                                                                      "symbol": {"withheld": "str"},
+                                                                                      "timestamp": "2026-12-14T06:00:00+00:00"}   # as UTC
     bad = {"client_order_id": API_KEY, "exchange_order_id": SECRET, "symbol": "FAKE" + "TOKEN", "side": TOKEN, "type": PASSWORD,
            "status": {"s": SIGNATURE}, "quantity": SIGNATURE, "filled": [PASSWORD], "price": {"p": NUMERIC}, "fee": TOKEN.encode(),
            "timestamp": f"2026-12-14 {SECRET}", "apiKey": API_KEY, "info": {"deep": [TOKEN]}}
@@ -340,7 +341,7 @@ def test_parse_order_keeps_no_value_outside_the_allowlist():
     fields = {**base, "exchange_order_id": SECRET, "client_order_id": API_KEY, "fee": True, "price": {"x": [TOKEN]},
               "request": {"headers": {"X": PASSWORD}}, "commission": SIGNATURE}
     with pytest.raises(Exception) as e:
-        parse_order(fields, operation="create_order")
+        parse_order(fields, operation="create_order", exchange="fake")
     ev = e.value.evidence
     assert ev["exchange_order_id"] == {"withheld": "str", "id_check": "no_documented_format"} and ev["client_order_id"] == {"withheld": "str"} and ev["price"] == {"withheld": "dict"}
     assert ev["fee"] == {"withheld": "bool"} and ev["other_fields_withheld"] == 2
@@ -357,14 +358,14 @@ class AllowlistVenue(FakeLive):
         self.create_calls += 1
         o = self._order(req, OrderStatus.OPEN, filled=0)
         self.store[req.client_order_id] = o
-        return parse_order(self._fields(o), operation="create_order")
+        return parse_order(self._fields(o), operation="create_order", exchange=self.name)
 
     async def get_order(self, symbol, order_id=None, client_order_id=None):
         o = await super().get_order(symbol, order_id, client_order_id)
-        return parse_order(self._fields(o), operation="get_order")
+        return parse_order(self._fields(o), operation="get_order", exchange=self.name, known_exchange_order_id=order_id)
 
     async def get_open_orders(self, symbol=None):
-        return [parse_order(self._fields(o), operation="get_open_orders") for o in await super().get_open_orders(symbol)]
+        return [parse_order(self._fields(o), operation="get_open_orders", exchange=self.name) for o in await super().get_open_orders(symbol)]
 
 
 def test_secrets_under_ordinary_answer_fields_reach_no_table_or_log(caplog):

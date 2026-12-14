@@ -103,13 +103,20 @@ does not authorise live trading, which stays LOCKED.
     - order answers (`contract.order_evidence`): `client_order_id` only in DEWAKO's own `DW` + 30-hex form; `side` / `type` /
       `status` only known values; `quantity` / `filled` / `price` / `fee` only finite numbers within |x| <= 10^12, at most 24
       significant digits, |exponent| <= 30, numeric text at most 32 ASCII characters (booleans, NaN, infinity and anything larger are
-      withheld; null stays null); `timestamp` only ISO-8601 or epoch seconds / milliseconds within 2009..2099; `exchange_order_id`
+      withheld; null stays null); `timestamp` only epoch seconds / milliseconds within [2009, 2100) UTC (integers compared as
+      integers, so any size is safe) or ISO-8601 text / a datetime, converted to UTC first and kept as UTC ISO-8601 within the same
+      range (a NAIVE value - no tzinfo, or a utcoffset() of None - is defined as UTC; a conversion that fails is withheld); `exchange_order_id`
       only if the adapter documents a format (`EXCHANGE_ORDER_ID_FORMATS`: paper `P<n>`, sim `S<n>`; none for Binance, which has no
       order support, or test doubles), the value matches it AND it equals the id already recorded for the order - otherwise withheld
       with `id_check` (`no_documented_format`, `format_mismatch`, `format_ok_unconfirmed`, `differs_from_order`); `symbol` always
       withheld; anything else `{"withheld": <type>}`; other fields only counted. Location integers are kept only as list positions
-      0..9999. Evidence, details and operation names an adapter builds by hand are re-checked the same way; malformed or unhashable
-      values (lists, dicts, sets, numbers, booleans, null, objects with hostile `str` / `==` / `hash`) never raise.
+      0..9999. Evidence, details and operation names an adapter builds by hand are re-checked the same way. Only exact built-in types
+      are read (a `str` subclass or an object of a type with a hostile metaclass is withheld, never hashed or compared); dicts are read
+      with `dict.items()` and only exact-`str` keys are used, so keys whose `__hash__` / `__eq__` raise or lie are only counted; malformed
+      or unhashable values never raise, and each public sanitizer also has a never-raise guard as a last line of defence.
+    - `parse_order(fields, operation=, exchange=, known_exchange_order_id=)`: `exchange` is required; no production adapter calls it
+      yet (paper and sim build `Order` directly; Binance has no order support). Any failure inside validation, not only a
+      ValidationError, becomes `InvalidExchangeResponse` (`unparsable_input`), raised with no chained exception.
     Tested on SQLite and PostgreSQL with fake keys, secrets, signatures, tokens and passwords under `fee`, `price`, `quantity`,
     `exchange_order_id` and extra fields, as strings, bytes, numbers, 60-deep nesting, 500 values and 300 keys, as dict keys, error
     type names and discriminator tags, and in validators that base64-, hex-, ROT13-, URL-, JSON-encode, reverse, upper-case, space out

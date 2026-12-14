@@ -13,7 +13,7 @@ import math
 import re
 import typing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Optional
@@ -105,7 +105,8 @@ def redact(text: str, creds: Optional[dict] = None) -> str:
 
 _CORE_ERROR_TYPES = frozenset(typing.get_args(ErrorType))
 # DEWAKO's own validation errors (raised as PydanticCustomError with these types) and their fixed messages
-DEWAKO_ERROR_MESSAGES = {"fee_is_boolean": "fee must be a number or null, not a boolean"}
+DEWAKO_ERROR_MESSAGES = {"fee_is_boolean": "fee must be a number or null, not a boolean",
+                         "unparsable_input": "the answer could not be read"}
 _MESSAGES = {
     "missing": "field required", "extra_forbidden": "field not allowed", "none_required": "must be null",
     "float_parsing": "not a valid number", "float_type": "not a valid number", "finite_number": "not a finite number",
@@ -135,21 +136,55 @@ EXCHANGE_OPERATIONS = frozenset({"create_order", "get_order", "cancel_order", "g
                                  "get_fills", "get_balance"})
 
 
+_TYPE_LIST = tuple(_INPUT_TYPES.items())
+
+
 def _type_name(v: Any) -> str:
-    return _INPUT_TYPES.get(type(v), "object")
+    """By identity: a type with a hostile metaclass __hash__ / __eq__ is never hashed or compared."""
+    t = type(v)
+    for k, name in _TYPE_LIST:
+        if t is k:
+            return name
+    return "object"
+
+
+def _never_raises(fallback: Any):
+    """Last line of defence for the public sanitizers: whatever an adapter supplies, they return, never raise. The real defence is
+    structural (exact types, no hashing or comparing of adapter-supplied objects); tests check detailed results, not this fallback."""
+    def wrap(f):
+        def inner(*a: Any, **k: Any) -> Any:
+            try:
+                return f(*a, **k)
+            except Exception:
+                return fallback() if callable(fallback) else fallback
+        inner.__name__, inner.__doc__ = f.__name__, f.__doc__
+        return inner
+    return wrap
+
+
+def _str_keyed(d: dict) -> tuple[dict, int]:
+    """A dict's entries whose keys are exact str, and how many other keys there were. dict.items() hands out the stored keys without
+    hashing or comparing them, and a new dict of exact-str keys never calls an adapter's __hash__ / __eq__."""
+    plain, other = {}, 0
+    for k, v in dict.items(d):
+        if type(k) is str:
+            plain[k] = v
+        else:
+            other += 1
+    return plain, other
 
 
 def _safe_error_type(t: Any) -> str:
-    return t if isinstance(t, str) and (t in _CORE_ERROR_TYPES or t in DEWAKO_ERROR_MESSAGES) else "custom_error"
+    return t if type(t) is str and (t in _CORE_ERROR_TYPES or t in DEWAKO_ERROR_MESSAGES) else "custom_error"
 
 
 LOC_MAX_INDEX = 9_999        # pydantic puts list positions in a location; a larger number is not one of those
 
 
 def _safe_loc(part: Any) -> Any:
-    if isinstance(part, int) and not isinstance(part, bool) and 0 <= part <= LOC_MAX_INDEX:
+    if type(part) is int and 0 <= part <= LOC_MAX_INDEX:
         return part
-    if isinstance(part, str) and (part in _SAFE_LOC or _LOC_FUNCTION.fullmatch(part)):
+    if type(part) is str and (part in _SAFE_LOC or _LOC_FUNCTION.fullmatch(part)):
         return part
     return "<key>"
 
@@ -159,10 +194,12 @@ def _safe_message(error_type: str) -> str:
         "rejected by a custom validator" if error_type == "custom_error" else f"failed validation ({error_type})")
 
 
+@_never_raises("other")
 def safe_operation(op: Any) -> str:
-    return op if isinstance(op, str) and op in EXCHANGE_OPERATIONS else "other"
+    return op if type(op) is str and op in EXCHANGE_OPERATIONS else "other"
 
 
+@_never_raises(list)
 def validation_details(e: ValidationError, limit: int = 10) -> list[dict]:
     """Where (allowlisted location parts), what kind (allowlisted error type), a message from DEWAKO's own table, and the input's type.
     Neither the input nor pydantic's or a validator's message is kept: either can contain the input, transformed or not."""
@@ -174,16 +211,18 @@ def validation_details(e: ValidationError, limit: int = 10) -> list[dict]:
     return out
 
 
+@_never_raises(list)
 def safe_details(details: Any, limit: int = 10) -> list[dict]:
-    """Re-check details from anywhere (e.g. an adapter-built InvalidExchangeResponse) against the same allowlists."""
+    """Re-check details from anywhere (e.g. an adapter-built InvalidExchangeResponse) against the same allowlists. Only exact lists
+    and tuples, exact-str keys and exact-type values are read; nothing an adapter supplied is hashed or compared."""
     out = []
-    for d in (list(details[:limit]) if isinstance(details, (list, tuple)) else []):
-        d = d if isinstance(d, dict) else {}
+    for d in (list(details)[:limit] if type(details) is list or type(details) is tuple else []):
+        d = _str_keyed(d)[0] if isinstance(d, dict) else {}
         t = _safe_error_type(d.get("type"))
         it = d.get("input_type")
         loc = d.get("loc")
-        out.append({"loc": [_safe_loc(p) for p in (loc[:20] if isinstance(loc, (list, tuple)) else [])], "type": t,
-                    "msg": _safe_message(t), "input_type": it if isinstance(it, str) and it in _TYPE_NAMES else "object"})
+        out.append({"loc": [_safe_loc(p) for p in (list(loc)[:20] if type(loc) is list or type(loc) is tuple else [])], "type": t,
+                    "msg": _safe_message(t), "input_type": it if type(it) is str and it in _TYPE_NAMES else "object"})
     return out
 
 
@@ -215,18 +254,23 @@ def _withheld(v: Any, **why: str) -> dict:
     return {"withheld": _type_name(v), **why}
 
 
+@_never_raises(False)
 def _is_withheld(v: Any) -> bool:
-    """A marker this module wrote: {"withheld": <type name>} or, for exchange order ids, with {"id_check": <check>}. Type-safe: any
-    other shape, including unhashable or non-string values in it, is not a marker."""
-    if not isinstance(v, dict) or not isinstance(v.get("withheld"), str) or v["withheld"] not in _TYPE_NAMES:
+    """A marker this module wrote: {"withheld": <type name>} or, for exchange order ids, with {"id_check": <check>}. Any other shape -
+    other keys, keys that are not exact str (hostile __hash__ / __eq__ included), values that are not exact str - is not a marker."""
+    if not isinstance(v, dict):
         return False
-    extra = set(v) - {"withheld"}
-    return not extra or (extra == {"id_check"} and isinstance(v["id_check"], str) and v["id_check"] in ID_CHECKS)
+    plain, other = _str_keyed(v)
+    if other or type(plain.get("withheld")) is not str or plain["withheld"] not in _TYPE_NAMES:
+        return False
+    extra = set(plain) - {"withheld"}
+    return not extra or (extra == {"id_check"} and type(plain["id_check"]) is str and plain["id_check"] in ID_CHECKS)
 
 
 # Numeric evidence: a quantity, price or fee DEWAKO could plausibly see. Anything beyond these bounds is withheld, not stored: a
 # number is kept because it IS a quantity, price or fee, and an implausible one is just as likely to be something else.
 NUMBER_MAX_ABS = Decimal(10) ** 12           # larger than any quantity, price or fee in this system
+NUMBER_MAX_INT = 10 ** 12                     # the same bound as an int, compared without any conversion
 NUMBER_MAX_DIGITS = 24                       # significant digits
 NUMBER_MAX_TEXT = 32                         # characters of a numeric string
 NUMBER_MAX_EXPONENT = 30                     # |exponent| of a Decimal or of e-notation
@@ -237,15 +281,13 @@ def _number(v: Any) -> Any:
     non-finite values, oversized or over-precise numbers, numeric strings that are too long - withheld."""
     if v is None:
         return None
-    if isinstance(v, bool):
-        return _withheld(v)
-    if isinstance(v, int):
-        return v if abs(v) <= NUMBER_MAX_ABS else _withheld(v)
-    if isinstance(v, float):
+    if type(v) is int:                                    # exact types only: no bool, no subclass with its own methods
+        return v if -NUMBER_MAX_INT <= v <= NUMBER_MAX_INT else _withheld(v)
+    if type(v) is float:
         return v if math.isfinite(v) and abs(v) <= NUMBER_MAX_ABS else _withheld(v)
-    if isinstance(v, Decimal):
+    if type(v) is Decimal:
         d = v
-    elif isinstance(v, str) and len(v) <= NUMBER_MAX_TEXT and _NUMBER_TEXT.fullmatch(v.strip()):
+    elif type(v) is str and len(v) <= NUMBER_MAX_TEXT and _NUMBER_TEXT.fullmatch(v.strip()):
         try:
             d = Decimal(v.strip())
         except ArithmeticError:
@@ -260,36 +302,67 @@ def _number(v: Any) -> Any:
     return v.strip() if isinstance(v, str) else str(d)
 
 
+_OWN_ENUMS = (_types.Side, _types.OrderType, _types.OrderStatus)
+
+
 def _one_of(values: frozenset):
     def check(v: Any) -> Any:
-        v = v.value if isinstance(v, Enum) else v
-        return v.upper() if isinstance(v, str) and v.upper() in values else _withheld(v)
+        if any(type(v) is e for e in _OWN_ENUMS):  # DEWAKO's own enums only (by identity); another Enum's .value could be anything
+            v = v.value
+        return v.upper() if type(v) is str and v.upper() in values else _withheld(v)
     return check
 
 
 def _matching(rx: re.Pattern):
     def check(v: Any) -> Any:
-        return v if isinstance(v, str) and rx.fullmatch(v) else _withheld(v)
+        return v if type(v) is str and rx.fullmatch(v) else _withheld(v)
     return check
 
 
 EPOCH_MIN_S, EPOCH_MAX_S = 1_230_768_000, 4_102_444_800        # 2009-01-01 .. 2100-01-01 UTC, in seconds
+TIME_MIN = datetime(2009, 1, 1, tzinfo=timezone.utc)
+TIME_MAX = datetime(2100, 1, 1, tzinfo=timezone.utc)             # exclusive
+
+
+def _in_epoch_bounds(v: Any) -> bool:
+    """Seconds or milliseconds since 1970 within [2009, 2100). An int is compared as an int (no float conversion, so no
+    OverflowError for any size); a float must be finite first."""
+    if type(v) is int:
+        return EPOCH_MIN_S <= v < EPOCH_MAX_S or EPOCH_MIN_S * 1000 <= v < EPOCH_MAX_S * 1000
+    if type(v) is float and math.isfinite(v):
+        return EPOCH_MIN_S <= v < EPOCH_MAX_S or EPOCH_MIN_S * 1000 <= v < EPOCH_MAX_S * 1000
+    return False
+
+
+def _utc_in_bounds(dt: datetime, original: Any) -> Any:
+    """The instant in UTC, as ISO-8601, if it lies in [2009-01-01, 2100-01-01) UTC. An aware value is converted to UTC FIRST, so an
+    offset cannot carry it across a bound. A NAIVE value (no tzinfo, or a tzinfo whose utcoffset() is None) is DEFINED as UTC: exchange
+    APIs give UTC, and Python would otherwise read it as this machine's local time. Anything the conversion cannot do (an offset
+    that leaves datetime's range, a tzinfo that raises) is withheld."""
+    try:
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            u = dt.replace(tzinfo=timezone.utc)
+        else:
+            u = dt.astimezone(timezone.utc)
+    except Exception:
+        return _withheld(original)
+    return u.isoformat() if TIME_MIN <= u < TIME_MAX else _withheld(original)
 
 
 def _time(v: Any) -> Any:
-    """A datetime or ISO-8601 text within 2009..2099, or an epoch number of seconds or milliseconds within the same range."""
-    if isinstance(v, str) and len(v) <= 40 and _ISO_TIME.fullmatch(v):
+    """ISO-8601 text or a datetime, as UTC ISO-8601, within [2009, 2100) UTC; or an epoch number of seconds or milliseconds within
+    the same range, as given."""
+    if type(v) is str:
+        if len(v) > 40 or not _ISO_TIME.fullmatch(v):
+            return _withheld(v)
         try:
-            year = datetime.fromisoformat(v.replace("Z", "+00:00")).year
+            dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
         except ValueError:
             return _withheld(v)
-        return v if 2009 <= year <= 2099 else _withheld(v)
-    if isinstance(v, datetime):
-        return v.isoformat() if 2009 <= v.year <= 2099 else _withheld(v)
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-        if EPOCH_MIN_S <= v < EPOCH_MAX_S or EPOCH_MIN_S * 1000 <= v < EPOCH_MAX_S * 1000:
-            return v
-    return _withheld(v)
+        return _utc_in_bounds(dt, v)
+    if type(v) is datetime:
+        return _utc_in_bounds(v, v)
+    return v if _in_epoch_bounds(v) else _withheld(v)
 
 
 ORDER_EVIDENCE_FIELDS = {
@@ -306,16 +379,17 @@ ORDER_EVIDENCE_FIELDS = {
 def _exchange_order_id(v: Any, exchange: Optional[str], known: Any) -> Any:
     """Kept only if this adapter documents a format, the value matches it AND it equals the id DEWAKO already recorded for the order:
     a format match alone does not show that a value is harmless. Otherwise withheld, with why."""
-    rx = EXCHANGE_ORDER_ID_FORMATS.get(exchange) if isinstance(exchange, str) else None
+    rx = EXCHANGE_ORDER_ID_FORMATS.get(exchange) if type(exchange) is str else None
     if rx is None:
         return _withheld(v, id_check="no_documented_format")
-    if not isinstance(v, str) or not rx.fullmatch(v):
+    if type(v) is not str or not rx.fullmatch(v):
         return _withheld(v, id_check="format_mismatch")
-    if not isinstance(known, str) or not known:
+    if type(known) is not str or not known:
         return _withheld(v, id_check="format_ok_unconfirmed")
     return v if v == known else _withheld(v, id_check="differs_from_order")
 
 
+@_never_raises(lambda: {"withheld": "object"})
 def order_evidence(x: Any, *, exchange: Optional[str] = None, known_exchange_order_id: Any = None) -> dict:
     """What may be kept of an order answer DEWAKO could not trust: the allowlisted Order fields whose value passes that field's check
     (bounded numbers, known enum values, DEWAKO's own client-id form, bounded times, an exchange id only as _exchange_order_id allows;
@@ -328,31 +402,39 @@ def order_evidence(x: Any, *, exchange: Optional[str] = None, known_exchange_ord
             return _withheld(x)
     if not isinstance(x, dict):
         return _withheld(x)
+    x, odd_keys = _str_keyed(x)              # keys that are not exact str are never hashed or compared: only counted
     out: dict = {}
     for k, check in ORDER_EVIDENCE_FIELDS.items():
         if k in x:
             if _is_withheld(x[k]):
-                out[k] = x[k]
+                out[k] = dict(_str_keyed(x[k])[0])
             elif k == "exchange_order_id":
                 out[k] = _exchange_order_id(x[k], exchange, known_exchange_order_id)
             else:
                 out[k] = check(x[k])
-    others = sum(1 for k in x if k not in ORDER_EVIDENCE_FIELDS and k != "other_fields_withheld")
+    others = odd_keys + sum(1 for k in x if k not in ORDER_EVIDENCE_FIELDS and k != "other_fields_withheld")
     prior = x.get("other_fields_withheld")
-    others += prior if isinstance(prior, int) and not isinstance(prior, bool) and 0 <= prior < 10**6 else 0
+    others += prior if type(prior) is int and 0 <= prior < 10**6 else 0
     if others:
         out["other_fields_withheld"] = others
     return out
 
 
-def parse_order(fields: Any, *, operation: str, exchange: Optional[str] = None, known_exchange_order_id: Optional[str] = None) -> Order:
+def parse_order(fields: Any, *, operation: str, exchange: str, known_exchange_order_id: Optional[str] = None) -> Order:
     """How an adapter turns an exchange's order answer into an Order (`fields`: the Order fields mapped from the answer). If validation
     fails, InvalidExchangeResponse carries only allowlisted evidence (order_evidence) and validation details, never raw values."""
     try:
         return Order.model_validate(fields)
     except ValidationError as e:
-        raise InvalidExchangeResponse(safe_operation(operation), order_evidence(fields, exchange=exchange,
-                                      known_exchange_order_id=known_exchange_order_id), validation_details(e)) from e
+        details = validation_details(e)
+    except Exception:
+        # anything else the answer made validation do (a hostile key or value raising, with whatever text it chose): unknown like
+        # any unparsable answer
+        details = [{"loc": [], "type": "unparsable_input", "msg": DEWAKO_ERROR_MESSAGES["unparsable_input"], "input_type": _type_name(fields)}]
+    # raised outside the except blocks: no __cause__ / __context__, so the original error - a ValidationError's text repeats every
+    # input value - is not reachable from this one by any traceback or log
+    raise InvalidExchangeResponse(safe_operation(operation),
+                                  order_evidence(fields, exchange=exchange, known_exchange_order_id=known_exchange_order_id), details)
 
 
 @dataclass(frozen=True)
