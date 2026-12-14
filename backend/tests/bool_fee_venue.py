@@ -18,8 +18,12 @@ class BoolFeeExchange(FakeLive):
     def fee_of(self, o):               # the venue's actual cumulative fee for an order
         return round(RATE * o.filled * (o.price or self.price), 12)
 
+    def _order(self, req, status=OrderStatus.FILLED, filled=None):
+        o = super()._order(req, status, filled)
+        return o.model_copy(update={"exchange_order_id": str(7_000_000 + len(self.store) + 1)})     # numeric, like most venues
+
     def raw_answer(self, o, fee):
-        """What the venue sends: its own JSON, including request details an adapter must never store as they are."""
+        """What the venue sends: its own JSON, including request details an adapter must never store."""
         return {"orderId": o.exchange_order_id, "clientOrderId": o.client_order_id, "symbol": o.symbol.replace("/", ""),
                 "side": o.side.value, "status": o.status.value, "origQty": str(o.quantity), "executedQty": str(o.filled),
                 "price": str(o.price), "commission": fee, "commissionAsset": "USDT",
@@ -29,8 +33,13 @@ class BoolFeeExchange(FakeLive):
     def _respond(self, endpoint, o):
         fee = True if self.bool_fee else self.fee_of(o)
         self.responses.append((endpoint, o.client_order_id, fee))
-        # the adapter's parse: Order fields mapped from the venue's JSON; a boolean fee raises InvalidExchangeResponse with that JSON
-        return parse_order({**o.model_dump(), "fee": fee}, operation=endpoint, raw=self.raw_answer(o, fee))
+        raw = self.raw_answer(o, fee)
+        # the adapter's parse: Order fields mapped from the venue's JSON (this adapter also passes the request details through, which
+        # parse_order must count and never keep); a boolean fee raises InvalidExchangeResponse with allowlisted evidence only
+        fields = {"exchange_order_id": raw["orderId"], "client_order_id": raw["clientOrderId"], "symbol": o.symbol, "side": raw["side"],
+                  "type": o.type.value, "status": raw["status"], "quantity": raw["origQty"], "filled": raw["executedQty"],
+                  "price": raw["price"], "fee": raw["commission"], "request": raw["request"]}
+        return parse_order(fields, operation=endpoint)
 
     async def create_order(self, req):
         self.create_calls += 1

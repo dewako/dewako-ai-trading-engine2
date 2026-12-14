@@ -92,19 +92,23 @@ does not authorise live trading, which stays LOCKED.
     period) is still reported. Remaining: (a) a fill that lands on the venue between the open-orders read and the balance read of the
     same run is not seen as a lag and can still raise a false `balance_unexplained` (a narrow race, pre-existing); (b) for an adapter
     without fill history, only unresolved orders and open orders' `filled` show a lag.
-11. **Unparsable answers (fixed 14 Dec 2026).** Adapters parse order answers with `contract.parse_order()`; a failure raises
-    `InvalidExchangeResponse` carrying the exchange's raw answer, sanitised (`contract.sanitize_response`: secret-looking field names
-    and `key=value` secrets redacted, non-JSON made text, bounded to 4,000 characters). The engine stores it with the order event
+11. **Unparsable answers (fixed 14 Dec 2026, evidence by allowlist).** The engine stores evidence with the order event
     (`OUTCOME_UNKNOWN`, `RECONCILE_INCONCLUSIVE`, `CANCEL_OUTCOME_UNKNOWN`, `SYNC_UNTRUSTED_RESPONSE`) and in an
-    `EXCHANGE_RESPONSE_INVALID` audit entry, with the error labelled `INVALID_RESPONSE (<call>)`. A bare pydantic validation error
-    (an adapter that did not use `parse_order`) leaves only `contract.validation_details`: field location, error type, message with every
-    text form of the input cut out, and the input's type; never the input value, whatever field it sits under, and never pydantic's own
-    text (which repeats the inputs). Tested with fake keys, secrets, signatures, tokens and passwords under `fee`, `price` and `quantity`,
-    nested and non-string: none reaches any table or the logs. Note: with `parse_order` the exchange's raw answer IS kept (sanitised by
-    field name and `key=value` patterns only), so a secret the exchange itself put under an ordinary field name would be stored. A reconciliation run records `exchange_response_invalid` (the
-    call, the errors, the sanitised answer) instead of `exchange_unreachable`, which is kept for failures where nothing was received.
-    An unparsable answer while syncing an active order is now treated like an untrusted answer (UNKNOWN, reconciliation required,
-    incident), where it used to be left unchanged as "could not reach the exchange".
+    `EXCHANGE_RESPONSE_INVALID` audit entry, labelled `INVALID_RESPONSE (<call>)`; reconciliation records `exchange_response_invalid`
+    instead of `exchange_unreachable`. Nothing the exchange sent, and nothing a validator wrote, is stored as it is:
+    - validation failures (`contract.validation_details`): location parts only if numeric, a DEWAKO model field name or a pydantic
+      tag (else `<key>`); error type only if a pydantic built-in type or DEWAKO's own (else `custom_error`); a message from DEWAKO's
+      own table for that type (never pydantic's or a validator's text, which can carry the input, transformed or not); the input's
+      type. The boolean fee is DEWAKO's own error type `fee_is_boolean`, so it keeps its specific message;
+    - order answers (`contract.order_evidence`): `client_order_id` only in DEWAKO's own `DW` + 30-hex form, `exchange_order_id` only
+      digits or a UUID, `side` / `type` / `status` only known values, `quantity` / `filled` / `price` / `fee` only numbers (or booleans),
+      `timestamp` only ISO-8601 or an epoch number; `symbol` always withheld; anything else `{"withheld": <type>}`; other fields only
+      counted. Evidence or details an adapter builds by hand are re-checked the same way, and so is the operation name.
+    Tested on SQLite and PostgreSQL with fake keys, secrets, signatures, tokens and passwords under `fee`, `price`, `quantity`,
+    `exchange_order_id` and extra fields, as strings, bytes, numbers, 60-deep nesting, 500 values and 300 keys, as dict keys, error
+    type names and discriminator tags, and in validators that base64-, hex-, ROT13-, URL-, JSON-encode, reverse, upper-case, space out
+    or slice the input: no fragment of any form reaches any table or the logs. Kept on purpose: numbers under numeric fields and
+    numeric exchange order ids (a numeric credential placed there would be stored).
 
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
