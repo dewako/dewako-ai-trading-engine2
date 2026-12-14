@@ -96,8 +96,12 @@ does not authorise live trading, which stays LOCKED.
     `InvalidExchangeResponse` carrying the exchange's raw answer, sanitised (`contract.sanitize_response`: secret-looking field names
     and `key=value` secrets redacted, non-JSON made text, bounded to 4,000 characters). The engine stores it with the order event
     (`OUTCOME_UNKNOWN`, `RECONCILE_INCONCLUSIVE`, `CANCEL_OUTCOME_UNKNOWN`, `SYNC_UNTRUSTED_RESPONSE`) and in an
-    `EXCHANGE_RESPONSE_INVALID` audit entry, with the error labelled `INVALID_RESPONSE (<call>)`; an adapter that raises a bare
-    validation error still leaves the failing fields and their inputs. A reconciliation run records `exchange_response_invalid` (the
+    `EXCHANGE_RESPONSE_INVALID` audit entry, with the error labelled `INVALID_RESPONSE (<call>)`. A bare pydantic validation error
+    (an adapter that did not use `parse_order`) leaves only `contract.validation_details`: field location, error type, message with every
+    text form of the input cut out, and the input's type; never the input value, whatever field it sits under, and never pydantic's own
+    text (which repeats the inputs). Tested with fake keys, secrets, signatures, tokens and passwords under `fee`, `price` and `quantity`,
+    nested and non-string: none reaches any table or the logs. Note: with `parse_order` the exchange's raw answer IS kept (sanitised by
+    field name and `key=value` patterns only), so a secret the exchange itself put under an ordinary field name would be stored. A reconciliation run records `exchange_response_invalid` (the
     call, the errors, the sanitised answer) instead of `exchange_unreachable`, which is kept for failures where nothing was received.
     An unparsable answer while syncing an active order is now treated like an untrusted answer (UNKNOWN, reconciliation required,
     incident), where it used to be left unchanged as "could not reach the exchange".
