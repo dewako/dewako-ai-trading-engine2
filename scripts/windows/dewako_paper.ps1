@@ -5,6 +5,7 @@
 #   Stop it:               powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action stop
 #   Live vs backtest:      powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action verify   (read-only)
 #   Paper test bot:        ... -Action testbot [-Step report|start|stop|baseline]   (report is read-only; see docs/PAPER_TEST_BOT.md)
+#   Before the baseline:   ... -Action preflight   (read-only checks; the baseline step runs it too and refuses on a FAIL)
 #   (-Action run is what the scheduled task calls, -Action watchdog what the watchdog task calls every 5 minutes,
 #    -Action selftest what CI runs under Windows PowerShell 5.1 and PowerShell 7; you do not need to run them yourself.)
 #
@@ -19,7 +20,7 @@
 #   7. stops this PC from sleeping or hibernating on AC power
 #   8. verifies: the app is healthy, live Binance data gives the 1,210 candles the strategy needs, the bot is enabled
 param(
-    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest", "verify", "testbot")] [string]$Action = "setup",
+    [ValidateSet("setup", "run", "status", "stop", "watchdog", "selftest", "verify", "testbot", "preflight")] [string]$Action = "setup",
     [ValidateSet("report", "start", "stop", "baseline")] [string]$Step = "report",   # testbot only
     [string]$Root = "C:\Users\Dewako\Documents\DEWAKO-AI",
     [string]$TestUrl = "",         # selftest only: a local HTTP server serving rows0.json / rows1.json / rows2.json (CI starts one)
@@ -152,6 +153,263 @@ function Login($s) {
 }
 
 
+# ------------------------------------------------------------------------------------------------------------- preflight helpers
+# Owner-approved 9 Dec 2026: READ-ONLY. Nothing here changes a Windows setting, the registry, the engine or its database; it only reads,
+# and writes its own report under paper-state\logs. FAIL = a critical prerequisite (non-zero exit, no baseline); WARNING = not critical.
+# Passing it does not guarantee uninterrupted operation.
+function Pf([string]$name, [string]$status, [string]$detail, [string]$fix = "") {
+    [pscustomobject][ordered]@{ check = $name; status = $status; detail = $detail; remediation = $fix }
+}
+# Seconds of a powercfg /q setting on AC power: the second-to-last hex value of its output ("Current AC Power Setting Index", then DC).
+# Language-independent. -1 when it cannot be read.
+function Powercfg-AcSeconds([string[]]$lines) {
+    $hex = @($lines | ForEach-Object { [regex]::Matches($_, "0x[0-9a-fA-F]{8}") } | ForEach-Object { $_.Value })
+    if ($hex.Count -lt 2) { return -1 }
+    return [Convert]::ToInt64($hex[$hex.Count - 2], 16)
+}
+function Timeout-Verdict([string]$name, [long]$seconds, [string]$fix) {
+    if ($seconds -lt 0) { return Pf $name "WARNING" "could not be read from powercfg" $fix }
+    if ($seconds -eq 0) { return Pf $name "PASS" "never, on AC power" }
+    return Pf $name "FAIL" "after $([math]::Round($seconds / 60)) minutes on AC power" $fix
+}
+# Win32_Battery.BatteryStatus: 1 discharging, 2 on AC, 3 full, 4 low, 5 critical, 6-9 charging, 10 undefined, 11 partially charged.
+function Battery-Verdict($codes) {
+    $c = @($codes | Where-Object { $null -ne $_ })
+    if ($c.Count -eq 0) { return Pf "AC power" "PASS" "no battery found (a desktop runs on mains power)" }
+    if (@($c | Where-Object { $_ -in 1, 4, 5 }).Count) { return Pf "AC power" "FAIL" "running on battery (status $($c -join ','))" "Plug the laptop into mains power and keep it plugged in for the 30 days." }
+    if (@($c | Where-Object { $_ -in 2, 3, 6, 7, 8, 9 }).Count -eq $c.Count) { return Pf "AC power" "PASS" "on AC power (status $($c -join ','))" }
+    return Pf "AC power" "WARNING" "battery status $($c -join ',') does not say whether AC power is connected" "Check that the charger is connected."
+}
+# Windows Update pause: PASS when paused for at least $days more days, WARNING otherwise (never critical: Windows caps a pause at 5 weeks).
+function Pause-Verdict([string]$expiry, [datetime]$nowUtc, [int]$days = 30) {
+    $fix = "Settings > Windows Update > Pause updates: choose the longest pause (up to 5 weeks), and set Active hours to the hours you use the PC. A pause cannot be guaranteed to hold for 30 days."
+    if (-not $expiry) { return Pf "Windows Update paused" "WARNING" "updates are not paused" $fix }
+    try { $t = [datetime]::Parse($expiry, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) }
+    catch { return Pf "Windows Update paused" "WARNING" "pause end '$expiry' could not be read" $fix }
+    $left = ($t - $nowUtc).TotalDays
+    if ($left -lt 0) { return Pf "Windows Update paused" "WARNING" "the pause ended $($t.ToString('yyyy-MM-dd HH:mm')) UTC" $fix }
+    if ($left -lt $days) { return Pf "Windows Update paused" "WARNING" "paused until $($t.ToString('yyyy-MM-dd HH:mm')) UTC, $([math]::Floor($left)) days: shorter than $days" $fix }
+    return Pf "Windows Update paused" "PASS" "paused until $($t.ToString('yyyy-MM-dd HH:mm')) UTC"
+}
+function Disk-Verdict([double]$freeGB) {
+    $fix = "Free disk space on the drive that holds paper-state (empty the Recycle Bin, remove large downloads)."
+    if ($freeGB -lt 1) { return Pf "disk space" "FAIL" ("{0:N1} GB free (needs at least 1 GB)" -f $freeGB) $fix }
+    if ($freeGB -lt 5) { return Pf "disk space" "WARNING" ("{0:N1} GB free (below 5 GB)" -f $freeGB) $fix }
+    return Pf "disk space" "PASS" ("{0:N1} GB free" -f $freeGB)
+}
+function Decision-Verdict([double]$age) {
+    $fix = "The engine is not deciding: run -Action status, then restart it (Stop-ScheduledTask/Start-ScheduledTask -TaskName 'Dewako Paper')."
+    if ($age -lt 0) { return Pf "bot deciding" "FAIL" "no engine log or no bot decision found" $fix }
+    if ($age -gt $StaleMinutes) { return Pf "bot deciding" "FAIL" "last bot decision $age min ago (over $StaleMinutes)" $fix }
+    return Pf "bot deciding" "PASS" "last bot decision $age min ago"
+}
+# /health is HTTP 200 for "ok" AND for "not_ready" (503 only for SYSTEM_DEGRADED), so the body decides, not the status code.
+function Health-Verdict($code, [string]$body) {
+    $n = "engine readiness (/health)"
+    $fix = "Run -Action status to see which worker or startup step is not ready; restart the engine if it does not recover."
+    if ($null -eq $code -or "$code" -eq "0") { return Pf $n "FAIL" "no answer from the engine on $Api" "Start the 'Dewako Paper' task in Task Scheduler, then run -Action status." }
+    try { $j = $body | ConvertFrom-Json -ErrorAction Stop }
+    catch { return Pf $n "FAIL" "HTTP $code with a response that is not JSON" $fix }
+    $names = @(); if ($null -ne $j) { $names = @($j.PSObject.Properties.Name) }
+    if (-not ($names -contains "status") -or -not ($names -contains "state")) { return Pf $n "FAIL" "HTTP $code; the response has no status or no state field" $fix }
+    if ("$code" -eq "200" -and $j.status -eq "ok" -and $j.state -in @("READY", "READY_LIVE_BLOCKED")) { return Pf $n "PASS" "HTTP 200, status ok, state $($j.state)" }
+    return Pf $n "FAIL" "HTTP $code, status '$($j.status)', state '$($j.state)'" $fix
+}
+# Worker rows read from the engine database (read-only): every critical worker must be HEALTHY, as the engine's own readiness rule.
+function Workers-Verdict($workers) {
+    $n = "worker health (database)"
+    $fix = "Run -Action status; restart the engine if a critical worker does not return to HEALTHY."
+    $w = @($workers | Where-Object { $null -ne $_ })
+    if ($w.Count -eq 0) { return Pf $n "FAIL" "no worker health rows: the engine's workers have not registered" $fix }
+    $crit = @($w | Where-Object { "$($_.critical)" -eq "1" -and $_.status -ne "HEALTHY" } | ForEach-Object { "$($_.name)=$($_.status)" })
+    if ($crit.Count) { return Pf $n "FAIL" ("critical workers not healthy: " + ($crit -join ", ")) $fix }
+    $other = @($w | Where-Object { "$($_.critical)" -ne "1" -and $_.status -ne "HEALTHY" } | ForEach-Object { "$($_.name)=$($_.status)" })
+    if ($other.Count) { return Pf $n "WARNING" ("non-critical workers not healthy: " + ($other -join ", ")) $fix }
+    return Pf $n "PASS" "$($w.Count) workers, all HEALTHY"
+}
+# Market-data freshness from the engine side (not the Binance ping): when market_data (every 60 s) and price_refresh (every 5 s) last
+# succeeded. Older than $maxMin minutes is FAIL; a worker with no row is WARNING (an older engine may not have it).
+function Freshness-Verdict($workers, [datetime]$nowUtc, [int]$maxMin = 10) {
+    $n = "market data fresh (engine)"
+    $fix = "The engine is not refreshing market data: check the internet connection, then run -Action status."
+    $w = @($workers | Where-Object { $null -ne $_ })
+    $stale = @(); $missing = @(); $seen = @()
+    foreach ($name in @("market_data", "price_refresh")) {
+        $row = $w | Where-Object { $_.name -eq $name } | Select-Object -First 1
+        if ($null -eq $row) { $missing += $name; continue }
+        if (-not $row.last_success) { $stale += "$name never succeeded"; continue }
+        try { $t = [datetimeoffset]::Parse("$($row.last_success)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime }
+        catch { $stale += "$name time unreadable"; continue }
+        $age = [math]::Round(($nowUtc - $t).TotalMinutes, 1)
+        if ($age -gt $maxMin) { $stale += "$name last succeeded $age min ago" } else { $seen += "$name $age min ago" }
+    }
+    if ($stale.Count) { return Pf $n "FAIL" (($stale -join "; ") + " (over $maxMin min)") $fix }
+    if ($missing.Count) { return Pf $n "WARNING" ("no health row for " + ($missing -join ", ")) $fix }
+    return Pf $n "PASS" ("last success: " + ($seen -join ", "))
+}
+# Database probe output (one JSON line from a read-only sqlite connection).
+function Database-Verdict([string]$text) {
+    $n = "database"
+    try { $j = $text | ConvertFrom-Json -ErrorAction Stop } catch { return Pf $n "FAIL" "read-only check failed: $text" "Do not start the baseline; send this output." }
+    if ($null -eq $j -or "$($j.quick_check)" -ne "ok") { return Pf $n "FAIL" "integrity check: '$($j.quick_check)'" "Do not start the baseline; send this output." }
+    return Pf $n "PASS" "readable (read-only), integrity ok, schema version $($j.version)"
+}
+# Windows Update active hours: both ends must be whole hours 0-23 and differ. They only keep Windows from restarting automatically inside
+# those hours; outside them, or for some updates, it may still restart.
+function ActiveHours-Verdict($start, $end) {
+    $n = "Windows Update active hours"
+    $fix = "Settings > Windows Update > Advanced options > Active hours: set them to cover the hours you use the PC."
+    $valid = @($start, $end | Where-Object { $null -ne $_ -and "$_" -match '^\d{1,2}$' -and [int]"$_" -le 23 })
+    if ($valid.Count -ne 2) { return Pf $n "WARNING" "active hours could not be established (start '$start', end '$end')" $fix }
+    if ([int]"$start" -eq [int]"$end") { return Pf $n "WARNING" "start and end are both $($start):00, so active hours are not established" $fix }
+    return Pf $n "PASS" ("$($start):00 to $($end):00: no automatic restart inside these hours; Windows may still restart outside them")
+}
+# Reachability of the venue only: it says nothing about the engine's market data (see "market data fresh (engine)").
+function Ping-Verdict([bool]$ok, [string]$err) {
+    $n = "Binance endpoint reachable"
+    if ($ok) { return Pf $n "PASS" "api.binance.com answers a ping (reachability only, not market-data freshness)" }
+    return Pf $n "FAIL" "api.binance.com not reachable: $err" "Check the internet connection; the bot needs Binance market data."
+}
+# A report name that two runs in the same millisecond cannot share.
+function Preflight-ReportName([datetime]$nowUtc) {
+    return ("preflight-{0}-{1}.json" -f $nowUtc.ToString("yyyyMMddTHHmmssfffZ"), [guid]::NewGuid().ToString("N").Substring(0, 8))
+}
+# The ONLY writer in the preflight: creates a new file and refuses to replace an existing one.
+function Write-PreflightReport([string]$dir, [string]$name, [string]$json) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $path = Join-Path $dir $name
+    $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+    try { $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($json); $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+    return $path
+}
+# Static read-only proof, from the parsed code: every function Run-Preflight calls, directly or through other functions, may only read.
+# Allowed writes: the report writer above. Returns the offending code (empty = read-only).
+function Readonly-Violations([string]$text, [string]$entry = "Run-Preflight", [string]$writer = "Write-PreflightReport") {
+    $tk = $null; $er = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tk, [ref]$er)
+    $defs = @{}
+    foreach ($f in $tree.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $defs[$f.Name] = $f }
+    if (-not $defs.ContainsKey($entry)) { return @("entry function $entry not found") }
+    $seen = @{}; $queue = New-Object System.Collections.Generic.Queue[string]; $queue.Enqueue($entry)
+    $out = New-Object System.Collections.Generic.List[string]
+    $verbs = '^(Set|New|Remove|Stop|Start|Restart|Rename|Move|Clear|Disable|Enable|Register|Unregister|Suspend|Resume|Add|Export|Copy|Install|Uninstall|Update|Out-File|Invoke-Item)'
+    $natives = @("reg", "reg.exe", "bcdedit", "sc", "sc.exe", "shutdown", "net", "netsh", "wmic", "schtasks", "taskkill", "cmd", "cmd.exe")
+    $members = @("Open", "OpenWrite", "Create", "CreateText", "WriteAllText", "WriteAllBytes", "WriteAllLines", "AppendAllText", "Delete", "Move",
+                 "Copy", "SetValue", "CreateSubKey", "DeleteSubKey", "DeleteSubKeyTree", "DeleteValue", "Kill", "SetAccessControl")
+    while ($queue.Count) {
+        $name = $queue.Dequeue(); if ($seen.ContainsKey($name)) { continue }; $seen[$name] = $true
+        $fn = $defs[$name]
+        foreach ($cmd in $fn.Body.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+            $c = "" + $cmd.GetCommandName()
+            if ($defs.ContainsKey($c) -and -not $seen.ContainsKey($c)) { $queue.Enqueue($c) }
+            $isWriter = ($name -eq $writer)
+            if (($c -match $verbs) -and -not ($c -eq "New-Object" -or ($isWriter -and $c -eq "New-Item"))) { $out.Add("${name}: $($cmd.Extent.Text)") }
+            if ($c -in $natives) { $out.Add("${name}: $($cmd.Extent.Text)") }
+            if ($c -eq "powercfg" -and ($cmd.CommandElements.Count -lt 2 -or $cmd.CommandElements[1].Extent.Text -ne "/q")) { $out.Add("${name}: $($cmd.Extent.Text)") }
+            if ($c -in @("Invoke-WebRequest", "Invoke-RestMethod", "iwr", "irm")) {
+                for ($i = 1; $i -lt $cmd.CommandElements.Count; $i++) {
+                    $el = $cmd.CommandElements[$i]
+                    if ($el -is [System.Management.Automation.Language.CommandParameterAst]) {
+                        $pn = $el.ParameterName
+                        $val = if ($el.Argument) { $el.Argument.Extent.Text } elseif ($i + 1 -lt $cmd.CommandElements.Count) { $cmd.CommandElements[$i + 1].Extent.Text } else { "" }
+                        if ($pn -in @("Body", "InFile", "OutFile") -or ($pn -eq "Method" -and $val.Trim("'", '"') -ne "Get")) { $out.Add("${name}: $($cmd.Extent.Text)") }
+                    }
+                }
+            }
+        }
+        if ($name -ne $writer) {
+            foreach ($m in $fn.Body.FindAll({ param($x) $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+                if ("$($m.Member.Value)" -in $members) { $out.Add("${name}: $($m.Extent.Text)") }
+            }
+        }
+        foreach ($str in $fn.Body.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $x -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true)) {
+            $v = "$($str.Value)"
+            if ($v -match "sqlite3\.connect" -and ($v -notmatch "mode=ro" -or $v -match "(?i)\b(insert|update|delete|drop|create|alter|vacuum|attach)\b|pragma\s+\w+\s*=")) { $out.Add("${name}: database code that is not read-only") }
+        }
+    }
+    return ,$out.ToArray()
+}
+# Worker health and freshness are read from rows the engine stores; a killed engine never marks them STOPPED, so with no running engine
+# (no process or no answer) they describe the past: FAIL instead of whatever they say.
+function Stored-Verdict([bool]$engineUp, $verdict) {
+    if ($engineUp) { return $verdict }
+    return Pf $verdict.check "FAIL" "no running engine: the stored values are not current" "Start the 'Dewako Paper' task in Task Scheduler, then run -Action preflight again."
+}
+function Preflight-ExitCode($results) { if (@($results | Where-Object { $_.status -eq "FAIL" }).Count) { return 1 } else { return 0 } }
+
+# The probes. Each reads only; any error becomes a WARNING or FAIL result, never an exception.
+function Run-Preflight {
+    $r = New-Object System.Collections.Generic.List[object]
+    $nowUtc = (Get-Date).ToUniversalTime()
+    try { $r.Add((Battery-Verdict (@(Get-CimInstance Win32_Battery -ErrorAction Stop) | ForEach-Object { [int]$_.BatteryStatus }))) }
+    catch { $r.Add((Pf "AC power" "WARNING" "battery status unreadable: $($_.Exception.Message)" "Check that the charger is connected.")) }
+    $r.Add((Timeout-Verdict "sleep on AC power" (Powercfg-AcSeconds @(powercfg /q SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>$null)) "Run yourself: powercfg /change standby-timeout-ac 0"))
+    $r.Add((Timeout-Verdict "hibernate on AC power" (Powercfg-AcSeconds @(powercfg /q SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE 2>$null)) "Run yourself: powercfg /change hibernate-timeout-ac 0"))
+    $ux = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings" -ErrorAction SilentlyContinue
+    $r.Add((Pause-Verdict ("" + $ux.PauseUpdatesExpiryTime) $nowUtc))
+    $r.Add((ActiveHours-Verdict $ux.ActiveHoursStart $ux.ActiveHoursEnd))
+    $rebootFix = "Restart Windows now, before the baseline, then run -Action preflight again."
+    $wu = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"
+    $cbs = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
+    if ($wu -or $cbs) { $r.Add((Pf "pending restart" "FAIL" ("restart required by " + (@(@("Windows Update") * [int]$wu + @("component servicing") * [int]$cbs) -join " and ") + "; Windows may restart on its own (a scheduled restart time is not readable)") $rebootFix)) }
+    else { $r.Add((Pf "pending restart" "PASS" "no restart required by Windows Update or component servicing (a scheduled restart is not detectable beyond this)")) }
+    $pfro = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
+    if ($pfro) { $r.Add((Pf "pending file operations" "WARNING" "files are waiting to be replaced at the next restart (often harmless)" $rebootFix)) }
+    $procs = @(Engine-Procs)
+    if ($procs.Count -eq 0) { $r.Add((Pf "engine process" "FAIL" "no engine process" "Start the 'Dewako Paper' task in Task Scheduler, then run -Action status.")) }
+    else { $r.Add((Pf "engine process" "PASS" "$($procs.Count) process(es) (the venv launcher and the engine)")) }
+    $code = 0; $body = ""
+    try { $h = Invoke-WebRequest "$Api/health" -UseBasicParsing -TimeoutSec 5; $code = [int]$h.StatusCode; $body = "" + $h.Content }
+    catch { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode; $body = "" + $_.ErrorDetails.Message } }
+    $r.Add((Health-Verdict $code $body))
+    $r.Add((Decision-Verdict (Current-Decision-Age)))
+    $db = Join-Path $State "dewako_trading.db"
+    $workers = @()
+    if (-not (Test-Path $db)) { $r.Add((Pf "database" "FAIL" "not found: $db" "Run -Action setup.")) }
+    else {
+        # no double quotes in the code: Windows PowerShell 5.1 mangles them in arguments to native programs
+        $probe = "import sqlite3,sys,json; c=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'?mode=ro',uri=True,timeout=10); " +
+                 "q=c.execute('PRAGMA quick_check').fetchone()[0]; v=c.execute('SELECT MAX(version) FROM schema_version').fetchone()[0]; " +
+                 "w=[dict(zip(('name','status','critical','last_success'),x)) for x in c.execute('SELECT name,status,critical,last_success FROM worker_health ORDER BY name')]; " +
+                 "print(json.dumps({'quick_check':q,'version':v,'workers':w}))"
+        $out = ("" + (Native { & $Py -I -c $probe $db 2>&1 } | Select-Object -Last 1)).Trim()
+        $r.Add((Database-Verdict $out))
+        try { $workers = @(($out | ConvertFrom-Json -ErrorAction Stop).workers) } catch { $workers = @() }
+    }
+    $engineUp = ($procs.Count -gt 0) -and ("$code" -ne "0")
+    $r.Add((Stored-Verdict $engineUp (Workers-Verdict $workers)))
+    $r.Add((Stored-Verdict $engineUp (Freshness-Verdict $workers $nowUtc)))
+    $pingOk = $true; $pingErr = ""
+    try { Invoke-WebRequest "https://api.binance.com/api/v3/ping" -UseBasicParsing -TimeoutSec 10 | Out-Null } catch { $pingOk = $false; $pingErr = $_.Exception.Message }
+    $r.Add((Ping-Verdict $pingOk $pingErr))
+    try { $drive = (Get-Item $State).PSDrive; $r.Add((Disk-Verdict ($drive.Free / 1GB))) }
+    catch { $r.Add((Pf "disk space" "WARNING" "free space unreadable" "")) }
+
+    $exit = Preflight-ExitCode $r
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $sha = ("" + (Native { git -C $Repo rev-parse HEAD } | Select-Object -Last 1)).Trim()
+    $report = [ordered]@{
+        recorded_at_utc = $nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ"); local_time = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss zzz")
+        verdict = $(if ($exit) { "FAIL" } else { "PASS" }); exit_code = $exit
+        note = "Read-only checks at one moment. Passing does not guarantee uninterrupted operation."
+        system = [ordered]@{ computer = $env:COMPUTERNAME; os = "$($os.Caption) $($os.Version)"; last_boot = "$($os.LastBootUpTime)"
+                             powershell = "$($PSVersionTable.PSVersion) $($PSVersionTable.PSEdition)"; engine_commit = $sha }
+        results = $r
+    }
+    $path = Write-PreflightReport $Logs (Preflight-ReportName $nowUtc) ($report | ConvertTo-Json -Depth 6)
+    return [pscustomobject]@{ results = $r; exit = $exit; path = $path }
+}
+function Show-Preflight($pf) {
+    foreach ($x in $pf.results) {
+        $c = @{ PASS = "Green"; WARNING = "Yellow"; FAIL = "Red" }[$x.status]
+        Write-Host ("{0,-8} {1}: {2}" -f $x.status, $x.check, $x.detail) -ForegroundColor $c
+        if ($x.status -ne "PASS" -and $x.remediation) { Write-Host "         fix: $($x.remediation)" }
+    }
+    Write-Host "report: $($pf.path)"
+    Write-Host "These are read-only checks at one moment: passing them does not guarantee uninterrupted operation."
+}
+
+
 # ------------------------------------------------------------------------------------------------------------- testbot helpers
 # Pure functions (no API, no files): the selftest runs them in CI.
 # The limits with the test bot's own streak/cooldown override set; every other field is kept exactly. $null if the engine does not know
@@ -213,10 +471,15 @@ if ($Action -eq "testbot") {
         Ledger; exit $LASTEXITCODE
     }
     if ($Step -eq "baseline") {
+        Say "preflight (read-only) before the baseline"
+        $pf = Run-Preflight
+        Show-Preflight $pf
+        if ($pf.exit) { Die "preflight failed: the qualification baseline was NOT written, and the 30-day count has NOT started. Fix the FAIL checks and run this again." }
         $sha = (Native { git -C $Repo rev-parse HEAD } | Select-Object -Last 1).Trim()
         if ($sha -notmatch "^[0-9a-f]{40}$") { Die "could not read the git commit of $Repo ($sha)" }
         $extra = [ordered]@{ bots = $bots; limits = (Invoke-RestMethod "$Api/risk/limits" -Headers $h); health = (Invoke-RestMethod "$Api/health/detailed" -Headers $h)
-                             runs_log = @(Get-Content (Join-Path $Logs "runs.log") -Tail 5 -ErrorAction SilentlyContinue) }
+                             runs_log = @(Get-Content (Join-Path $Logs "runs.log") -Tail 5 -ErrorAction SilentlyContinue)
+                             preflight = [ordered]@{ report = $pf.path; results = $pf.results } }
         $tmp = Join-Path $State "baseline-api.tmp.json"
         $extra | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $tmp
         $out = Join-Path $State ("qualification-baseline-{0}.json" -f (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ"))
@@ -283,6 +546,14 @@ if ($Action -eq "testbot") {
 
 # ------------------------------------------------------------------------------------------------------------- run
 # Decision matching (read-only): every logged bot decision against the backtest code on the same Binance candles.
+# Read-only system and engine checks before the 30-day baseline (owner-approved 9 Dec 2026). Non-zero exit when a critical check fails.
+if ($Action -eq "preflight") {
+    $pf = Run-Preflight
+    Show-Preflight $pf
+    if ($pf.exit) { Write-Host "preflight: FAILED (critical checks above); fix them, then run it again" -ForegroundColor Red }
+    else { Write-Host "preflight: passed (warnings, if any, are listed above)" -ForegroundColor Green }
+    exit $pf.exit
+}
 if ($Action -eq "verify") {
     & $Py (Join-Path $Repo "scripts\verify_decisions.py") --logs $Logs --bot $BotId
     exit $LASTEXITCODE
@@ -380,6 +651,160 @@ if ($Action -eq "selftest") {
     $row.timeframe = "4h"
     Check "testbot: wrong timeframe found" (Testbot-RowProblem $row) "timeframe is '4h', expected '1h'"
     Check "testbot: missing bot" (Testbot-RowProblem $null) "the bot does not exist"
+    # ---- preflight: data-driven cases. Each case: n = name, a = arguments, e = expected status. The same tables drive the mutation checks.
+    function Run-Cases([string]$fn, $cases) {
+        $bad = @()
+        foreach ($c in $cases) { $x = $c.a; try { $st = (& $fn @x).status } catch { $st = "ERROR: $($_.Exception.Message)" }; if ("$st" -ne $c.e) { $bad += "$($c.n): got $st, expected $($c.e)" } }
+        return ,$bad
+    }
+    function Check-Cases([string]$label, [string]$fn, $cases) {
+        $bad = Run-Cases $fn $cases
+        Check "$label ($(@($cases).Count) cases)" ($bad -join " | ") ""
+    }
+    $pc = @("Power Setting GUID: 29f6c1db (Sleep after)", "  Minimum Possible Setting: 0x00000000", "  Maximum Possible Setting: 0xffffffff",
+            "  Possible Settings increment: 0x00000001", "Current AC Power Setting Index: 0x00000708", "Current DC Power Setting Index: 0x00000384")
+    Check "preflight: powercfg AC value read" (Powercfg-AcSeconds $pc) 1800
+    $pc[4] = "Aktueller Index der Wechselstromeinstellung: 0x00000000"
+    Check "preflight: powercfg AC never, any language" (Powercfg-AcSeconds $pc) 0
+    Check "preflight: powercfg unreadable" (Powercfg-AcSeconds @("nothing")) -1
+    $n = [datetime]::SpecifyKind([datetime]"2026-12-09T14:00:00", [DateTimeKind]::Utc)
+    $T = @{
+        timeout = @(@{ n = "30 min"; a = @("sleep", 1800, "x"); e = "FAIL" }, @{ n = "never"; a = @("sleep", 0, "x"); e = "PASS" }, @{ n = "unreadable"; a = @("sleep", -1, "x"); e = "WARNING" })
+        battery = @(@{ n = "discharging"; a = @(, @(1)); e = "FAIL" }, @{ n = "charging"; a = @(, @(6)); e = "PASS" }, @{ n = "no battery"; a = @(, @()); e = "PASS" },
+                    @{ n = "one of two discharging"; a = @(, @(2, 1)); e = "FAIL" }, @{ n = "unclear"; a = @(, @(11)); e = "WARNING" })
+        pause = @(@{ n = "not paused"; a = @("", $n); e = "WARNING" }, @{ n = "20 days"; a = @("2026-12-29T14:00:00Z", $n); e = "WARNING" },
+                  @{ n = "34 days"; a = @("2027-01-12T14:00:00Z", $n); e = "PASS" }, @{ n = "ended"; a = @("2026-12-01T00:00:00Z", $n); e = "WARNING" })
+        disk = @(@{ n = "0.5 GB"; a = @(0.5); e = "FAIL" }, @{ n = "3 GB"; a = @(3); e = "WARNING" }, @{ n = "50 GB"; a = @(50); e = "PASS" })
+        decision = @(@{ n = "stale"; a = @(300); e = "FAIL" }, @{ n = "none"; a = @(-1); e = "FAIL" }, @{ n = "recent"; a = @(30); e = "PASS" })
+        health = @(@{ n = "200 ok READY_LIVE_BLOCKED"; a = @(200, '{"status":"ok","state":"READY_LIVE_BLOCKED"}'); e = "PASS" },
+                   @{ n = "200 ok READY"; a = @(200, '{"status":"ok","state":"READY"}'); e = "PASS" },
+                   @{ n = "200 not_ready"; a = @(200, '{"status":"not_ready","state":"STARTING"}'); e = "FAIL" },
+                   @{ n = "200 with degraded status"; a = @(200, '{"status":"degraded","state":"SYSTEM_DEGRADED"}'); e = "FAIL" },
+                   @{ n = "503 degraded"; a = @(503, '{"status":"degraded","state":"SYSTEM_DEGRADED"}'); e = "FAIL" },
+                   @{ n = "200 ok but unknown state"; a = @(200, '{"status":"ok","state":"STARTING"}'); e = "FAIL" },
+                   @{ n = "200 missing status"; a = @(200, '{"state":"READY"}'); e = "FAIL" },
+                   @{ n = "200 missing state"; a = @(200, '{"status":"ok"}'); e = "FAIL" },
+                   @{ n = "200 malformed JSON"; a = @(200, '{"status":"ok",'); e = "FAIL" },
+                   @{ n = "200 not JSON"; a = @(200, 'ok'); e = "FAIL" },
+                   @{ n = "200 empty body"; a = @(200, ''); e = "FAIL" },
+                   @{ n = "200 JSON array"; a = @(200, '[1,2]'); e = "FAIL" },
+                   @{ n = "no answer"; a = @(0, ''); e = "FAIL" })
+        active = @(@{ n = "8 to 17"; a = @(8, 17); e = "PASS" }, @{ n = "strings 8 to 17"; a = @("8", "17"); e = "PASS" }, @{ n = "overnight 20 to 6"; a = @(20, 6); e = "PASS" },
+                   @{ n = "start missing"; a = @($null, 17); e = "WARNING" }, @{ n = "end missing"; a = @(8, $null); e = "WARNING" },
+                   @{ n = "start 24"; a = @(24, 17); e = "WARNING" }, @{ n = "end 25"; a = @(8, 25); e = "WARNING" }, @{ n = "start -1"; a = @(-1, 5); e = "WARNING" },
+                   @{ n = "not a number"; a = @("abc", 5); e = "WARNING" }, @{ n = "start equals end"; a = @(9, 9); e = "WARNING" })
+        ping = @(@{ n = "reachable"; a = @($true, ""); e = "PASS" }, @{ n = "unreachable"; a = @($false, "timeout"); e = "FAIL" })
+        database = @(@{ n = "ok"; a = @('{"quick_check":"ok","version":14,"workers":[]}'); e = "PASS" }, @{ n = "corrupt"; a = @('{"quick_check":"*** in database main ***","version":14}'); e = "FAIL" },
+                     @{ n = "python error"; a = @("sqlite3.OperationalError: unable to open database file"); e = "FAIL" })
+    }
+    $W = { param($name, $status, $critical, $ago) [pscustomobject]@{ name = $name; status = $status; critical = $critical; last_success = $(if ($null -eq $ago) { $null } else { $n.AddMinutes(-$ago).ToString("yyyy-MM-ddTHH:mm:ss.ffffff") + "+00:00" }) } }
+    $T.workers = @(@{ n = "all healthy"; a = @(, @((& $W "exit_monitor" "HEALTHY" 1 1), (& $W "market_data" "HEALTHY" 0 1))); e = "PASS" },
+                   @{ n = "critical degraded"; a = @(, @((& $W "exit_monitor" "DEGRADED" 1 1), (& $W "market_data" "HEALTHY" 0 1))); e = "FAIL" },
+                   @{ n = "critical failed"; a = @(, @((& $W "risk_equity" "FAILED" 1 1))); e = "FAIL" },
+                   @{ n = "non-critical degraded"; a = @(, @((& $W "exit_monitor" "HEALTHY" 1 1), (& $W "market_data" "DEGRADED" 0 1))); e = "WARNING" },
+                   @{ n = "no rows"; a = @(, @()); e = "FAIL" })
+    $T.fresh = @(@{ n = "both recent"; a = @(@((& $W "market_data" "HEALTHY" 0 1), (& $W "price_refresh" "HEALTHY" 0 0.2)), $n); e = "PASS" },
+                 @{ n = "market data 30 min old"; a = @(@((& $W "market_data" "HEALTHY" 0 30), (& $W "price_refresh" "HEALTHY" 0 0.2)), $n); e = "FAIL" },
+                 @{ n = "price never succeeded"; a = @(@((& $W "market_data" "HEALTHY" 0 1), (& $W "price_refresh" "STARTING" 0 $null)), $n); e = "FAIL" },
+                 @{ n = "price_refresh row missing"; a = @(@((& $W "market_data" "HEALTHY" 0 1)), $n); e = "WARNING" },
+                 @{ n = "no rows"; a = @(@(), $n); e = "WARNING" })
+    Check-Cases "preflight: sleep/hibernate timeout" "Timeout-Verdict" $T.timeout
+    Check-Cases "preflight: AC power" "Battery-Verdict" $T.battery
+    Check-Cases "preflight: Windows Update pause" "Pause-Verdict" $T.pause
+    Check-Cases "preflight: disk space" "Disk-Verdict" $T.disk
+    Check-Cases "preflight: bot deciding" "Decision-Verdict" $T.decision
+    Check-Cases "preflight: /health body, not HTTP 200" "Health-Verdict" $T.health
+    Check-Cases "preflight: active hours" "ActiveHours-Verdict" $T.active
+    Check-Cases "preflight: Binance reachability" "Ping-Verdict" $T.ping
+    Check-Cases "preflight: database" "Database-Verdict" $T.database
+    Check-Cases "preflight: worker health" "Workers-Verdict" $T.workers
+    Check-Cases "preflight: market data freshness" "Freshness-Verdict" $T.fresh
+    $T.stored = @(@{ n = "engine down, stored PASS"; a = @($false, (Pf "worker health (database)" "PASS" "x")); e = "FAIL" },
+                  @{ n = "engine up, stored PASS"; a = @($true, (Pf "worker health (database)" "PASS" "x")); e = "PASS" },
+                  @{ n = "engine up, stored WARNING"; a = @($true, (Pf "market data fresh (engine)" "WARNING" "x")); e = "WARNING" })
+    Check-Cases "preflight: stored worker values need a running engine" "Stored-Verdict" $T.stored
+    Check "preflight: stored verdict keeps its check name" (Stored-Verdict $false (Pf "market data fresh (engine)" "PASS" "x")).check "market data fresh (engine)"
+    Check "preflight: freshness names a worker that never succeeded" ((Freshness-Verdict $T.fresh[2].a[0] $n).detail -match "price_refresh never succeeded") $true
+    Check "preflight: ping wording says reachability only" ((Ping-Verdict $true "").detail -match "reachability only, not market-data freshness") $true
+    Check "preflight: active hours wording promises no restart-free time" ((ActiveHours-Verdict 8 17).detail -match "may still restart") $true
+    Check "preflight: warnings alone exit 0" (Preflight-ExitCode @((Pf "a" "PASS" ""), (Pf "b" "WARNING" ""))) 0
+    Check "preflight: one FAIL exits 1" (Preflight-ExitCode @((Pf "a" "PASS" ""), (Pf "b" "FAIL" ""))) 1
+
+    # ---- report: repeated runs in the same millisecond get different files, and an existing report is never replaced
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("dewako-preflight-test-" + [guid]::NewGuid().ToString("N"))
+    $names = @(1..5 | ForEach-Object { Preflight-ReportName $n })
+    Check "preflight: 5 runs in one millisecond, 5 report names" (@($names | Select-Object -Unique).Count) 5
+    Check "preflight: report name has milliseconds" ($names[0] -match '^preflight-20261209T140000000Z-[0-9a-f]{8}\.json$') $true
+    $paths = @($names | ForEach-Object { Write-PreflightReport $tmpDir $_ ('{"run":"' + $_ + '"}') })
+    Check "preflight: 5 repeated runs, 5 report files" (@(Get-ChildItem $tmpDir -Filter "preflight-*.json").Count) 5
+    $before = Get-Content $paths[0] -Raw
+    $refused = $false; try { Write-PreflightReport $tmpDir $names[0] '{"run":"overwrite"}' | Out-Null } catch { $refused = $true }
+    Check "preflight: an existing report is never replaced" ($refused -and ((Get-Content $paths[0] -Raw) -eq $before)) $true
+    Remove-Item -Recurse -Force $tmpDir
+
+    # ---- read-only: the checker on this script, then on deliberately broken scripts (each must be caught)
+    $src = Get-Content $PSCommandPath -Raw
+    Check "preflight is read-only (Run-Preflight and every function it calls)" ((Readonly-Violations $src) -join " | ") ""
+    $tree = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$null)
+    $called = @($tree.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq "Run-Preflight" }, $true).Body.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { "" + $_.GetCommandName() } | Select-Object -Unique)
+    Check "preflight checker follows helpers (Engine-Procs, Current-Decision-Age, Native, Write-PreflightReport are called)" (@("Engine-Procs", "Current-Decision-Age", "Native", "Write-PreflightReport" | Where-Object { $called -notcontains $_ }).Count) 0
+    $ok = 'function Run-Preflight { $x = Helper; Write-PreflightReport "d" "n" "{}" }' + "`n" + 'function Write-PreflightReport($d,$n,$j) { New-Item -ItemType Directory -Path $d | Out-Null; [System.IO.File]::Open("p", "CreateNew") }' + "`n"
+    $bads = [ordered]@{
+        "registry write in a helper" = 'function Helper { Set-ItemProperty -Path "HKLM:\x" -Name a -Value 1 }'
+        "registry write two helpers deep" = 'function Helper { Deeper }' + "`n" + 'function Deeper { New-ItemProperty -Path "HKLM:\x" -Name a -Value 1 }'
+        "power setting change" = 'function Helper { powercfg /change standby-timeout-ac 0 }'
+        "reg.exe" = 'function Helper { reg add HKLM\x /v a /d 1 /f }'
+        "POST to the engine" = 'function Helper { Invoke-RestMethod "http://127.0.0.1:8000/bots/x/enable" -Method Post }'
+        "request with a body" = 'function Helper { Invoke-WebRequest "http://x" -Body "{}" }'
+        "database opened for writing" = 'function Helper { $c = "import sqlite3; c=sqlite3.connect(''x.db''); c.execute(''select 1'')" }'
+        "database write through a read-only URI" = 'function Helper { $c = "import sqlite3; c=sqlite3.connect(''file:x?mode=ro'',uri=True); c.execute(''DELETE FROM bots'')" }'
+        "file write outside the report writer" = 'function Helper { Set-Content -Path "x" -Value 1 }'
+        ".NET file write outside the report writer" = 'function Helper { [System.IO.File]::WriteAllText("x", "1") }'
+        "engine task stopped" = 'function Helper { Stop-ScheduledTask -TaskName "Dewako Paper" }'
+        "process killed" = 'function Helper { taskkill /F /IM python.exe }'
+    }
+    Check "preflight checker: clean sample passes" ((Readonly-Violations ($ok + 'function Helper { Get-ItemProperty "HKLM:\x"; Invoke-WebRequest "http://x" -UseBasicParsing }')) -join " | ") ""
+    Check "preflight checker: a writer that Run-Preflight never calls is out of scope" ((Readonly-Violations ($ok + 'function Helper { 1 }' + "`n" + 'function Unused { Set-ItemProperty -Path "HKLM:\x" -Name a -Value 1 }')) -join " | ") ""
+    foreach ($k in $bads.Keys) { Check "preflight checker catches: $k" ((Readonly-Violations ($ok + $bads[$k])).Count -gt 0) $true }
+
+    # ---- mutation checks: each function rewritten with one deliberate fault must fail its own cases (run here, on Windows, in CI)
+    function Mutant-Killed([string]$fnName, [string]$old, [string]$new, [scriptblock]$detect) {
+        $tk = $null; $er = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput((Get-Content $PSCommandPath -Raw), [ref]$tk, [ref]$er)
+        $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $fnName }, $true)
+        if ($null -eq $f -or -not $f.Extent.Text.Contains($old)) { return "mutation does not apply" }
+        $mutant = $f.Extent.Text.Replace($old, $new)
+        return [bool](& { . ([scriptblock]::Create($mutant)); & $detect })
+    }
+    $M = @(
+        @("Health-Verdict", '"$code" -eq "200" -and $j.status -eq "ok" -and', '"$code" -eq "200" -or', { (Run-Cases "Health-Verdict" $T.health).Count -gt 0 }),
+        @("Health-Verdict", ' -and $j.state -in @("READY", "READY_LIVE_BLOCKED")', '', { (Run-Cases "Health-Verdict" $T.health).Count -gt 0 }),
+        @("Health-Verdict", 'catch { return Pf $n "FAIL" "HTTP $code with a response that is not JSON" $fix }', 'catch { return Pf $n "PASS" "x" }', { (Run-Cases "Health-Verdict" $T.health).Count -gt 0 }),
+        @("Workers-Verdict", '"$($_.critical)" -eq "1" -and $_.status -ne "HEALTHY"', '"$($_.critical)" -eq "1" -and $_.status -eq "FAILED"', { (Run-Cases "Workers-Verdict" $T.workers).Count -gt 0 }),
+        @("Workers-Verdict", 'if ($w.Count -eq 0) { return Pf $n "FAIL"', 'if ($w.Count -eq 0) { return Pf $n "PASS"', { (Run-Cases "Workers-Verdict" $T.workers).Count -gt 0 }),
+        @("Freshness-Verdict", 'if ($age -gt $maxMin)', 'if ($age -gt 999)', { (Run-Cases "Freshness-Verdict" $T.fresh).Count -gt 0 }),
+        # without the "never succeeded" branch the status stays FAIL (the empty time fails to parse), so this mutation is caught by the reason
+        @("Freshness-Verdict", 'if (-not $row.last_success) { $stale += "$name never succeeded"; continue }', '', { (Freshness-Verdict $T.fresh[2].a[0] $n).detail -notmatch "price_refresh never succeeded" }),
+        @("Freshness-Verdict", 'if ($missing.Count) { return Pf $n "WARNING"', 'if ($missing.Count) { return Pf $n "PASS"', { (Run-Cases "Freshness-Verdict" $T.fresh).Count -gt 0 }),
+        @("ActiveHours-Verdict", '-le 23', '-le 99', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
+        @("ActiveHours-Verdict", 'if ([int]"$start" -eq [int]"$end")', 'if ($false)', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
+        @("ActiveHours-Verdict", '$valid.Count -ne 2', '$valid.Count -lt 1', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
+        @("Database-Verdict", '"$($j.quick_check)" -ne "ok"', '$false', { (Run-Cases "Database-Verdict" $T.database).Count -gt 0 }),
+        @("Ping-Verdict", 'if ($ok)', 'if ($true)', { (Run-Cases "Ping-Verdict" $T.ping).Count -gt 0 }),
+        @("Battery-Verdict", '$_ -in 1, 4, 5', '$_ -in 4, 5', { (Run-Cases "Battery-Verdict" $T.battery).Count -gt 0 }),
+        @("Pause-Verdict", 'if ($left -lt $days)', 'if ($false)', { (Run-Cases "Pause-Verdict" $T.pause).Count -gt 0 }),
+        @("Stored-Verdict", 'if ($engineUp) { return $verdict }', 'return $verdict', { (Run-Cases "Stored-Verdict" $T.stored).Count -gt 0 }),
+        @("Preflight-ReportName", '"preflight-{0}-{1}.json"', '"preflight-{0}.json"', { @(1..3 | ForEach-Object { Preflight-ReportName $n } | Select-Object -Unique).Count -lt 3 }),
+        @("Write-PreflightReport", '[System.IO.FileMode]::CreateNew', '[System.IO.FileMode]::Create', {
+            $d = Join-Path ([System.IO.Path]::GetTempPath()) ("dewako-mut-" + [guid]::NewGuid().ToString("N"))
+            Write-PreflightReport $d "a.json" '{"v":1}' | Out-Null
+            $caught = $true; try { Write-PreflightReport $d "a.json" '{"v":2}' | Out-Null; $caught = ((Get-Content (Join-Path $d "a.json") -Raw) -ne '{"v":1}') } catch { $caught = $false }
+            Remove-Item -Recurse -Force $d; $caught })
+    )
+    foreach ($m in $M) { Check "preflight mutation caught: $($m[0]) [$($m[1].Substring(0, [Math]::Min(40, $m[1].Length)))]" (Mutant-Killed $m[0] $m[1] $m[2] $m[3]) $true }
+    $b0 = $src.IndexOf('if ($Step -eq "baseline")')
+    $bl = $src.Substring($b0, $src.IndexOf('"--write-baseline"', $b0) - $b0)
+    Check "baseline runs preflight first and stops on FAIL" ($bl.Contains("Run-Preflight") -and ($bl -match 'if \(\$pf\.exit\) \{ Die')) $true
     if ($TestTasks) {
         $tn = "Dewako Selftest Watchdog"
         try {
