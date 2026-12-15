@@ -1,5 +1,8 @@
 # Owner-approved exception: `secrets-history` on PRs #48 and #49 (14-15 Dec 2026)
 
+**Status: closed on 15 Dec 2026.** The exception was used for the squash merges of #48 and #49 only, the two branches that
+held the flagged commits were deleted, and `secrets-history` passes on `main` again (see "Outcome" below).
+
 This note records a one-off exception to a required check. It deliberately does not quote any of the flagged test values.
 
 ## What failed and why
@@ -40,10 +43,24 @@ intermediate commits of the branch `phase5-accounting-review` (PR #48), written 
   checks out every branch (`fetch-depth: 0`) and gitleaks scans all of them, not only `main`. The three flagged commits are not on
   `main`, but they still exist on the two PR branches (`phase5-accounting-review` and `windows-preflight`), so `main`'s run
   reported the same 7 findings. Nothing new was found.
-- The only way to clear it without touching the scanner or rewriting history is to delete those two branches once their work is
-  in `main`. This needs a separate owner approval for each branch, and is not done by this note or by merging #49.
+- The only way to clear it without touching the scanner or rewriting history was to delete those two branches once their work was
+  in `main`. The owner approved each deletion separately.
 
-## Conditions
+## Outcome (15 Dec 2026)
 
-- Any other failing required check, or any finding outside the table above, voids the exception.
-- After the two branches are deleted, `secrets-history` must pass on `main`. If it does not, stop and report it to the owner.
+- `phase5-accounting-review` and `windows-preflight` were deleted on GitHub by the owner (`git push origin --delete`), after
+  checking that the laptop's repository clone was on `main` with a clean working tree and no unpushed commits. Both branches
+  held no work that was not already in `main` (the older one differed only by older versions of files that #49 later changed).
+- The failed `secrets-history` job on `main` (commit `bca3e12`, workflow run 49462823205) was re-run after each deletion. After the
+  first deletion it still reported the same 7 findings (the second branch still held the commits). After the second it passed:
+  152 commits scanned, no leaks found. All 12 required checks pass on `bca3e12`.
+- Not changed: `.gitleaks.toml`, the scanner rules, the branch protection settings and Git history; nothing was force-pushed; no
+  trading control was touched (live trading stays LOCKED).
+- The deleted branches' commits can still be read through the closed pull request pages #48 and #49. The flagged values are
+  invented test fixtures, not credentials.
+
+## Conditions (met)
+
+- No other required check failed, and no finding outside the table above appeared.
+- `secrets-history` passes on `main`. This exception is not a precedent: a new finding on any branch must be treated as real
+  until shown otherwise.
