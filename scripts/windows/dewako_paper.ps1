@@ -441,6 +441,13 @@ function Testbot-RowProblem($row) {
 }
 function Bot-Fingerprint($row) { if ($null -eq $row) { return "missing" }; return ($row | ConvertTo-Json -Compress -Depth 3) }
 function Ledger { param([string[]]$More) Native { & $Py (Join-Path $Repo "scripts\paper_ledger.py") --db (Join-Path $State "dewako_trading.db") @More } }
+# The last $n lines of a text file as PLAIN strings. Under Windows PowerShell 5.1 the lines Get-Content returns carry PSPath, PSDrive and PSProvider
+# properties, and ConvertTo-Json -Depth 8 follows those provider and drive objects without end: on 17 Dec 2026 `-Step baseline` ran at 100% CPU
+# and past 7 GB on the owner's laptop and never wrote the baseline. "$_" builds a new string with none of those properties.
+function Tail-Lines([string]$path, [int]$n) {
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    return @(Get-Content -LiteralPath $path -Tail $n -ErrorAction SilentlyContinue | ForEach-Object { "$_" })
+}
 
 
 # ------------------------------------------------------------------------------------------------------------- testbot
@@ -477,8 +484,8 @@ if ($Action -eq "testbot") {
         if ($pf.exit) { Die "preflight failed: the qualification baseline was NOT written, and the 30-day count has NOT started. Fix the FAIL checks and run this again." }
         $sha = (Native { git -C $Repo rev-parse HEAD } | Select-Object -Last 1).Trim()
         if ($sha -notmatch "^[0-9a-f]{40}$") { Die "could not read the git commit of $Repo ($sha)" }
-        $extra = [ordered]@{ bots = $bots; limits = (Invoke-RestMethod "$Api/risk/limits" -Headers $h); health = (Invoke-RestMethod "$Api/health/detailed" -Headers $h)
-                             runs_log = @(Get-Content (Join-Path $Logs "runs.log") -Tail 5 -ErrorAction SilentlyContinue)
+        $extra = [ordered]@{ bots = $bots; limits = (Invoke-RestMethod "$Api/risk/limits" -Headers $h -TimeoutSec 30); health = (Invoke-RestMethod "$Api/health/detailed" -Headers $h -TimeoutSec 30)
+                             runs_log = @(Tail-Lines (Join-Path $Logs "runs.log") 5)
                              preflight = [ordered]@{ report = $pf.path; results = $pf.results } }
         $tmp = Join-Path $State "baseline-api.tmp.json"
         $extra | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 $tmp
@@ -805,6 +812,16 @@ if ($Action -eq "selftest") {
     $b0 = $src.IndexOf('if ($Step -eq "baseline")')
     $bl = $src.Substring($b0, $src.IndexOf('"--write-baseline"', $b0) - $b0)
     Check "baseline runs preflight first and stops on FAIL" ($bl.Contains("Run-Preflight") -and ($bl -match 'if \(\$pf\.exit\) \{ Die')) $true
+    # 17 Dec 2026: the baseline hung at 100% CPU and 7 GB because run-log lines went into ConvertTo-Json -Depth 8 straight from Get-Content
+    # (Windows PowerShell 5.1). This check uses -Depth 2, so it stays small even if Tail-Lines regresses.
+    $tlf = [System.IO.Path]::GetTempFileName()
+    try {
+        Set-Content -Path $tlf -Value @("one", "two", "three") -Encoding UTF8
+        $tj = @{ runs_log = @(Tail-Lines $tlf 2) } | ConvertTo-Json -Depth 2 -Compress
+        Check "baseline run-log lines reach the JSON as plain strings" $tj '{"runs_log":["two","three"]}'
+        Check "Tail-Lines of a missing file is empty" (@(Tail-Lines "$tlf.missing" 2).Count) 0
+    } finally { Remove-Item -Force $tlf -ErrorAction SilentlyContinue }
+    Check "baseline takes its run-log lines through Tail-Lines, never raw Get-Content" (($bl -match 'runs_log = @\(Tail-Lines') -and ($bl -notmatch 'Get-Content')) $true
     if ($TestTasks) {
         $tn = "Dewako Selftest Watchdog"
         try {
