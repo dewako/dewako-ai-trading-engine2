@@ -6,6 +6,25 @@ Reviewed commit: `main` at `f39197a78f30f6151c791789b92a5a89780e6b99` (code and 
 pasted by the owner from a read-only query run on `DESKTOP-SUCHEI6` on 22 Dec 2026 (14:48 Asia/Dubai); the cloud session could not reach that
 machine and did not read its database. This is a self-review by the assistant, not independent assurance.
 
+## Owner decisions recorded 22 Dec 2026 (message 15:24 Asia/Dubai)
+These record decisions; they approve no baseline start and change no code, state or limit.
+1. **Pre-baseline test-bot evidence:** accepted as historical *functional* evidence only (the 55 round trips and the restart recovery show the
+   plumbing was exercised). It contributes **zero days** to the 30-day qualification, cannot substitute for continuous monitoring during
+   it, and its financial impact stays in the existing PAPER account. No further test-bot trading is needed only to repeat what is already
+   demonstrated. The test bot's pass criteria 1-3 (`PAPER_TEST_BOT.md`) are therefore treated as met by that history; criterion 4 (Dewako ETH
+   1.0 unaffected, `-Action verify`) is a property of the qualification window and is still checked inside it. The wording in `PHASE5_STATUS.md`
+   and `PAPER_TEST_BOT.md` is **not** edited by this PR; this section is the clarification of record until the owner asks for the text change.
+2. **Baseline initialisation:** in place. All historical balances, peak equity and risk state are preserved; nothing is reset or edited.
+   Preserved values at the time of audit: equity 9,905.316365, peak 10,019.207074, drawdown 1.1367%, headroom 888.03 USDT. The inherited
+   account state is accepted under the documented criteria.
+3. **Replay cost assumptions (section 5):** approved: fee floor 0.10% per side; separate spread reporting; separate slippage reporting;
+   0.24% minimum round-trip floor. The 0.24% is a **minimum, not a realistic upper bound**, and six observed fills cannot calibrate slippage.
+4. **Stress:** the existing 2x cost-stress gate is retained. The fixed-fee stress (spread and slippage scaled, fee held at 0.10%) is approved
+   for *future* implementation; it is not implemented here. Any change to replay fee accounting needs a separate approval.
+5. **#49's actual exit fill stays UNVERIFIED** until the laptop evidence (section 1) is collected and reviewed.
+
+Authorization state: PR #54 merge pending (revised here); baseline start not approved; live trading locked.
+
 ## 1. Position #49 and the exit-protection incident
 
 | Item | Evidence | Status |
@@ -67,15 +86,17 @@ Findings:
 2. **The cash check is anchored to the history, not to a fresh balance:** `expected = initial_cash (10,000) + sum(net of all closed positions)`
    (`paper_ledger.py` ~108). A reset would break that reconciliation for every position closed before it. Today it holds:
    10,000 - 94.68 = 9,905.32.
-3. **Ambiguity (owner decision, not a new requirement):** the test bot's criteria are listed inside the 30-day pass, while the 55 round trips and
-   the restart test happened *before* any baseline file exists, and "the 30-day count starts from that file's time". The documents do not say
-   whether pre-baseline test-bot evidence counts. Either reading is defensible; the owner should state which.
-4. The documented 3-4 day test-bot run *after* the baseline is not needed if (3) is answered "pre-baseline evidence counts"; if it is
-   answered "no", a short run is affordable (about 22 USDT a day; headroom below).
+3. **Ambiguity, now decided by the owner (see "Owner decisions"):** the test bot's criteria are listed inside the 30-day pass, while the 55 round
+   trips and the restart test happened *before* any baseline file exists, and "the 30-day count starts from that file's time". The owner
+   accepted the pre-baseline evidence as functional evidence only, with zero days counted toward the 30.
+4. The documented 3-4 day test-bot run *after* the baseline is therefore not required.
 
 State at the time of audit (from the laptop): equity 9,905.316365, peak 10,019.207074 (set by the test bot), drawdown 1.1367%, refusal level
 (10% of peak) 9,017.286366, **headroom 888.03 USDT** (8.863 points), daily P&L 0 on 2026-12-22, test bot disabled.
-Verdict: permitted by the written criteria; it costs 1.14% of the drawdown limit and fixes the opening peak, and it needs recording.
+Verdict: permitted by the written criteria. The inherited drawdown is 1.1367 percentage points of equity against the 10-point limit, i.e.
+**about 11.37% of the permitted drawdown budget** (1.1367 / 10.0) is already consumed; 88.63% remains. It also fixes the opening peak. Both
+need recording. (An earlier draft of this audit said "1.14% of the drawdown limit", which mixed the drawdown with the share of the budget;
+corrected on the owner's review.)
 
 ## 4. Recommended baseline initialisation (not implemented)
 
@@ -88,7 +109,8 @@ Recommendation: **baseline in place, with the opening state recorded explicitly.
 3. Record the opening state next to it (owner pastes, or a docs-only evidence note): exact `risk_state` row (the file keeps `drawdown_pct` but
    not the raw peak), `bot_risk_state` rows, cash, and the cumulative net of closed positions (-94.68), so that later reconciliation reads
    "cash = opening cash + net since baseline".
-4. State in the baseline record, before it starts, the owner's answer to 3.3 (does pre-baseline test-bot evidence count?).
+4. State in the baseline record, before it starts, the owner's decision on pre-baseline test-bot evidence (functional evidence only, zero
+   qualification days) and the preserved opening state (about 11.37% of the drawdown budget consumed). The baseline is **not approved** yet.
 5. Any change that would make a future baseline cleaner (for example writing the raw peak into the baseline file) is a code change and needs
    the owner's separate approval.
 
@@ -109,7 +131,8 @@ The open owner item ("replay fees") is **not** that the replay omits fees: the r
 simulated exchange does not report `Order.fee`, so replayed *positions and the replay's loss streak* are booked before fees while paper trading
 books after fees (`PHASE5_STATUS.md` limitation 1).
 
-Conservative non-zero assumptions proposed for the owner to approve (none implemented):
+Conservative non-zero assumptions. **Approved by the owner on 22 Dec 2026 as written below, with the 2x gate retained and the fixed-fee
+stress approved for future implementation only; nothing is implemented by this PR:**
 | Component | Proposed assumption | Reason |
 |---|---|---|
 | Fee | 0.10% per side as a floor, never lower: no maker rebate, no fee discount. Report it as its own line | owner rule (2026-11-07); matches the paper wallet's observed 0.1% per fill |
@@ -125,8 +148,8 @@ nothing about the distribution; it only shows the 0.01% floors are not conservat
 Booking the replay's fees on positions would change replay outcomes (loss-streak latches) and stored Stage 3 runs, so it stays an owner decision.
 
 ## 6. Still open
-* #49's own exit fill and orders (query in section 1).
-* Owner answer to 3.3 (does pre-baseline test-bot evidence count?).
-* Replay fees decision (section 5).
-* Baseline approval; a fresh preflight and `verify` on the day.
+* #49's own exit fill and orders (query in section 1): UNVERIFIED until the laptop output is collected and reviewed; required before baseline approval.
+* Changing replay fee accounting (booking fees on replayed positions and the replay's loss streak): separate owner approval.
+* Implementing the fixed-fee stress and the separate spread/slippage reporting: future work, needs its own change and tests.
+* Baseline approval (not given); a fresh preflight and `verify` on the day.
 * The two unexplained blue screens (17 Dec) remain a documented operational risk.
