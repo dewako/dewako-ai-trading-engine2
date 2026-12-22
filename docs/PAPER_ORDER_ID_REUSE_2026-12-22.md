@@ -1,7 +1,10 @@
 # Paper order ids restart after an engine restart (read-only investigation, 22 Dec 2026)
 
 Code read at `main` `99f7ac5e8477a85cd6e033b47abaf67d56e94300`. Reproductions used temporary SQLite databases and scripts outside the
-repository. No code, test, state, limit or setting was changed. Not run on PostgreSQL, on Windows or against the laptop.
+repository. No code, test, state, limit or setting was changed by the investigation. It was not run on PostgreSQL, on Windows or against the laptop.
+
+**Update (same day):** the owner approved the fix. `PaperAdapter.get_order` now matches the client order id alone when one is supplied, with
+regression tests in `backend/tests/test_paper_restart_order_ids.py`. The sections below describe the code **before** that change.
 
 ## Finding
 `PaperAdapter` numbers orders `P1, P2, ...` from an in-memory counter (`paper_trading/paper_exchange.py` 24, 73), so numbering restarts with
@@ -28,7 +31,7 @@ order can therefore carry the same `P<n>` as an older, unfinished order in the d
 * **A stuck exit** blocks further exits of that position: "exit quantity 1 exceeds the open position 1 less 1 already being sold". While it
   lasts, the stop cannot be executed. This is the serious case.
 * **The next restart clears it** if recovery asks before any new order exists: the order becomes `FAILED`, the reservation is released and an
-  exit can be sent again. The incident and the `orders` reconciliation flag stay until a person resolves them.
+  exit can be sent again. The incident and the `orders` reconciliation flag stay (see the next but one section).
 
 ## How reachable
 All of these are needed: (1) the process dies between the two commits above (or the fill transaction fails); (2) the order is not settled by
@@ -42,9 +45,34 @@ Laptop history: 110 orders, 110 trades, and the only incident is the exit-protec
 ## Also seen, independent of id reuse
 If the process dies in window (1), the next start raises `ACTIVE_ORDER_MISSING_ON_EXCHANGE` (CRITICAL) and marks `orders` reconciliation
 required, then fails the order. The simulated fill is lost, consistently (cash was never persisted). The incident and flag do not clear
-themselves for PAPER. In the engine-level reproduction new entries still executed. An owner would have to resolve it during qualification.
+themselves for PAPER. In the engine-level reproduction new entries still executed.
 
-## Assessment and proposal (nothing implemented)
+## The reconciliation flag and incident in PAPER: what they block, and why they stay (code reading)
+| Question | Finding |
+|---|---|
+| Live orders | blocked: `SafetyController.trading_state` returns `RECONCILIATION_REQUIRED` and `live_gate` refuses (LIVE is locked anyway) |
+| Paper entries | **not blocked**: `_entry_protection_refusals` (`engine.py`) counts only `EXIT_PROTECTION_UNVERIFIED` and `EXIT_BLOCKED_WIDE_SPREAD` incidents and never reads the reconciliation state |
+| Exits | not blocked |
+| Readiness, `-Action preflight` | not affected: `Application.readiness` does not read incidents or the flag, and the script has no check for either |
+| Visible where | `/health/detailed` (`reconciliation: unhealthy`), the incidents table, the audit log and server log |
+| Clearing the flag | `_settle_orders_scope` runs only inside `ReconciliationService.run`, which the application calls only for LIVE adapters. `ExecutionEngine._maybe_clear_reconciliation` does nothing. With only the paper exchange, nothing clears it |
+| Resolving the incident | `SafetyController.resolve_incident` exists, but no API route, dashboard or script calls it (same for `resolve_finding`) |
+
+**Should new paper entries be blocked?** A policy decision for the owner; nothing was changed.
+* For blocking: the incident is CRITICAL, LIVE would be blocked, and a paper run meant to prove behaviour should not carry on past an
+  unexplained order.
+* Against: once the order is `FAILED` the paper books are consistent (the fill, cash and position were never committed), and with no way to
+  resolve the incident, a block would stop paper trading permanently. While an order is still unresolved, its reservation and the
+  exit-size check already limit what can be done.
+
+**Proposal, in order (not implemented):**
+1. Make it visible: a `preflight` check that WARNs on any open incident or non-healthy reconciliation scope. No change to what trades.
+2. Give the owner a way to close it: an ADMIN-only route or script around `resolve_incident`, and, for the paper-only `orders` scope, a
+   clear-with-written-reason that refuses while any order is `SUBMITTING`, `UNKNOWN` or `RECONCILING`. No automatic resolution.
+3. Only then decide whether an open CRITICAL incident should block paper entries. That is a risk-policy change and needs its own approval
+   and tests.
+
+## Assessment and proposal made before the fix was approved
 **Not a baseline blocker:** paper only, never books a wrong fill, needs a narrow crash plus a failed recovery, clears on a clean restart, and
 the laptop shows no occurrence. This is the assistant's assessment; the owner decides. If it is going to be fixed, doing it **before** the
 baseline means the 30 days run on the final code.

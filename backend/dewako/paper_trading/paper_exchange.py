@@ -80,8 +80,10 @@ class PaperAdapter(ExchangeAdapter):
         raise InvalidOrder("market orders fill immediately in paper mode")
 
     async def get_order(self, symbol, order_id=None, client_order_id=None):
+        # A client order id, when given, is the only key: exchange ids restart at P1 with every process, so an order recorded before a
+        # restart can share its P<n> with an unrelated new one. No fallback to the exchange id.
         for o in self.orders.values():
-            if o.client_order_id == client_order_id or o.exchange_order_id == order_id:
+            if (o.client_order_id == client_order_id) if client_order_id is not None else (o.exchange_order_id == order_id):
                 return o
         raise OrderNotFound("order not found")
 
