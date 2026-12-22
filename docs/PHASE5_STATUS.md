@@ -20,6 +20,14 @@ evaluated and matching the backtest (`-Action verify`: only MATCH, NEAR or expla
 `PAPER_TEST_BOT.md` (at least 20 round trips, cash reconciled to the cent, one restart with an open test position recovered, Dewako ETH 1.0
 unaffected).
 
+**Owner clarification, 22 Dec 2026 (see `QUALIFICATION_READINESS_AUDIT_2026-12-22.md`):** the test bot's first three criteria (at least 20 round
+trips, cash reconciled to the cent, one restart with an open test position recovered) were met before any baseline file existed (55 round
+trips, restart recovery of position #49) and are accepted as **historical functional evidence only**. They contribute **zero days** to the
+30-day count, cannot substitute for continuous monitoring during it, and no further test-bot trading is needed only to repeat them. The
+fourth criterion (Dewako ETH 1.0 unaffected, checked with `-Action verify`) is a property of the qualification window and is still checked
+inside it. The baseline is taken in place: historical balances, peak equity and risk state are preserved, not reset. This clarifies the
+wording only; it does not approve the baseline, which remains not approved.
+
 ## Evidence held (and what it is not)
 | Item | Evidence | Not shown |
 |---|---|---|
