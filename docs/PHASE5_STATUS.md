@@ -7,8 +7,9 @@ Live trading: LOCKED. Testnet: not enabled. Phase 6: not started. Nothing here i
 - **Phase 4 (Backtesting):** `PHASE5_2_STAGE3_IMPLEMENTATION_PLAN.md` section 0 merged the Phase 4 re-qualification into Phase 5.2 Stage 3,
   so Stage 3A and 3B (`PHASE5_2_STAGE3A_FINAL_AUDIT.md`, `PHASE5_2_STAGE3B_FINAL_AUDIT.md`, both "PASSED, research foundation only") are its
   evidence. The paragraph after section 0 in that plan still describes Phase 4 as a separate milestone "after Stage 3, before Phase 6": that is
-  the earlier draft. **The repository does not record that the owner accepted the Phase 4 re-qualification.** It is listed below as an
-  owner decision, not assumed.
+  the earlier draft. **Owner decision, 21 Dec 2026: the Phase 4 re-qualification is accepted as PHASE 4 RE-QUALIFIED (research foundation
+  only), with the documented limitations and no claim of independent assurance.** The F1-F7 evidence mapping and the exact CI commit references
+  are in `PHASE4_REQUALIFICATION_DECISION.md`.
 - **Phase 5 (Paper trading):** Stage 3 research foundation passed. Operational paper qualification (below) has **not started**.
 
 ## What paper qualification requires (owner-approved, 1 Dec 2026)
@@ -125,5 +126,6 @@ does not authorise live trading, which stays LOCKED.
 
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
-the accounting review, if approved), verifies status and the test bot, and records the baseline. Owner decisions open: (1) accept or reject
-the Phase 4 re-qualification evidence; (2) replay fees (limitation 1). Linux: decided 9 Dec 2026 (deferred).
+the accounting review, if approved), verifies status and the test bot, and records the baseline. Owner decisions: (1) the Phase 4 re-qualification
+evidence was ACCEPTED on 21 Dec 2026 (research foundation only; see `PHASE4_REQUALIFICATION_DECISION.md`); (2) replay fees (limitation 1) is
+still open. Linux: decided 9 Dec 2026 (deferred).

@@ -1,6 +1,6 @@
 # Phase 5.2 Stage 3 - Paper Trading Qualification and Performance Validation - Plan (DRAFT v3, awaiting approval; no code changed)
 
-> Note (Dec 2026, documentation only): the paragraph after section 0 below, which places Phase 4 as a separate milestone after Stage 3, is the earlier plan; section 0 merges the two. Whether the owner formally accepted the Phase 4 re-qualification is not recorded in the repository: see `docs/PHASE5_STATUS.md`.
+> Note (Dec 2026, documentation only): the paragraph after section 0 below, which places Phase 4 as a separate milestone after Stage 3, is the earlier plan; section 0 merges the two. The owner accepted the Phase 4 re-qualification (research foundation only) on 21 Dec 2026: see `docs/PHASE4_REQUALIFICATION_DECISION.md` and `docs/PHASE5_STATUS.md`.
 
 Paper research only. Live trading stays LOCKED. Source briefs: "Phase 5 - Stage 1-10 roadmap" (Stage 3) and "Phase 3 & Phase 4 brief".
 
