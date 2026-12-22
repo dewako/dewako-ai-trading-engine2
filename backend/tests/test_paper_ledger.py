@@ -6,11 +6,13 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
 import pytest
 
+import dewako
 from dewako.core.types import Side
 from dewako.paper_trading.paper_exchange import PaperAdapter
 import tempfile
@@ -255,10 +257,15 @@ def test_a_failed_write_leaves_no_baseline_and_no_partial_file(tmp_path, monkeyp
 
 
 def test_the_direct_command_works_in_a_fresh_interpreter(tmp_path):
-    """The script finds the engine's consistency check by itself, as it must when the PowerShell script runs it."""
+    """The script finds the engine's consistency check by itself, as it must when the PowerShell script runs it.
+    The repository layout (scripts/ next to backend/) is built here: the Docker test image keeps the backend elsewhere."""
     db, path, ad, eng = setup_engine()
     trade(eng, ad, "b1", Side.BUY, 100.0)
-    script = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "paper_ledger.py"
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    script = repo / "scripts" / "paper_ledger.py"
+    shutil.copy(pathlib.Path(L.__file__), script)
+    shutil.copytree(pathlib.Path(dewako.__file__).parent, repo / "backend" / "dewako", ignore=shutil.ignore_patterns("__pycache__"))
     out = tmp_path / "baseline.json"
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     r = subprocess.run([sys.executable, str(script), "--db", path, "--write-baseline", str(out), "--sha", "abc123"],

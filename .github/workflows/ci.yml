@@ -154,6 +154,11 @@ jobs:
             pwsh -NoProfile -File scripts/windows/dewako_paper.ps1 -Action selftest -TestUrl http://127.0.0.1:8765 -TestTasks
             if ($LASTEXITCODE -ne 0) { throw "selftest failed under PowerShell 7" }
           } finally { Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue }
+      - name: paper ledger and qualification baseline writer on Windows (baselines are written only on the owner's Windows laptop)
+        working-directory: backend/tests
+        shell: bash
+        env: {PYTHONPATH: ".."}
+        run: python -m pytest -q -p no:cacheprovider --timeout=300 --timeout-method=thread test_paper_ledger.py
       - name: process cleanup helper + crash matrix + crash/recovery, x3
         working-directory: backend/tests
         shell: bash
