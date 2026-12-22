@@ -216,6 +216,13 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def close_incident(db, incident_id):
+    """TEST ONLY. The product has no way to close a LIVE incident (live is locked); tests that need one closed write it directly."""
+    with db.tx() as c:
+        assert c.execute("UPDATE incidents SET status='RESOLVED', resolved_by='test', resolved_at=?, resolution='closed by a test' "
+                         "WHERE id=? AND status='OPEN'", (now_iso(), incident_id)).rowcount == 1
+
+
 def engine_for(db, adapter, exchange="fake", exchange_id=None):
     safety = SafetyController(db)
     safety.workers_healthy = lambda: (True, "")      # fixture stand-in (also used by subprocess workers): the live gate fails closed without a supervisor

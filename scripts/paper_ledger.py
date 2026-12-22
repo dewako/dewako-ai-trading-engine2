@@ -123,6 +123,19 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
     return dict(bots=per, loss_streaks=streaks, account=account, accounting_check=check, counts=counts, fee_sources=sources, fee_gap=note)
 
 
+def baseline_blockers(c: sqlite3.Connection) -> list[str]:
+    """Why a qualification baseline may not be written: an open incident that is not merely HIGH, or a reconciliation scope that is
+    not HEALTHY. The preflight says the same; this stops a direct --write-baseline as well. Unreadable state blocks too."""
+    try:
+        out = [f"incident {r['id']} {r['severity']} {r['kind']} is open"
+               for r in c.execute("SELECT id, kind, severity FROM incidents WHERE status='OPEN' AND severity<>'HIGH' ORDER BY id")]
+        out += [f"reconciliation scope {r['scope']} is {r['state']}"
+                for r in c.execute("SELECT scope, state FROM reconciliation_state WHERE state<>'HEALTHY' ORDER BY scope")]
+    except sqlite3.OperationalError as e:
+        return [f"incidents and reconciliation state could not be read ({e})"]
+    return out
+
+
 def _covered(c: sqlite3.Connection, src_name: str, environment: str, has14: bool) -> str:
     """The venue reports an order's cumulative fee: a later valid report for the same order books what was not booked, on a later fill.
     Such a trade's fee is then known (it is inside the order's total); only the others are really unknown."""
@@ -177,8 +190,13 @@ def main(argv=None) -> int:
     if not os.path.exists(a.db):
         print(f"FAILED: no database at {a.db}")
         return 2
-    r = ledger(connect(a.db), a.initial_cash)
+    c = connect(a.db)
+    r = ledger(c, a.initial_cash)
     if a.write_baseline:
+        blockers = baseline_blockers(c)
+        if blockers:
+            print("FAILED: the qualification baseline was not written: " + "; ".join(blockers))
+            return 2
         if os.path.exists(a.write_baseline):
             print(f"FAILED: {a.write_baseline} exists; a baseline is never overwritten")
             return 2

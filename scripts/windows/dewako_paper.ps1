@@ -256,14 +256,18 @@ function Database-Verdict([string]$text) {
     if ($null -eq $j -or "$($j.quick_check)" -ne "ok") { return Pf $n "FAIL" "integrity check: '$($j.quick_check)'" "Do not start the baseline; send this output." }
     return Pf $n "PASS" "readable (read-only), integrity ok, schema version $($j.version)"
 }
-# Open incidents and raised reconciliation flags wait for a person (-Action reconcile). Nothing else surfaces them. WARNING, not FAIL.
+# Open incidents and raised reconciliation flags wait for a person (-Action reconcile). A CRITICAL incident, a raised flag or an
+# unreadable state is a FAIL, so no qualification baseline. Only a HIGH incident is a WARNING; any other severity counts as CRITICAL.
 function Reconciliation-Verdict($incidents, $scopes) {
     $n = "incidents and reconciliation flags"
-    if ($null -eq $incidents -or $null -eq $scopes) { return Pf $n "WARNING" "could not be read" "Run -Action reconcile." }
+    $fix = "Do not start the baseline: run -Action reconcile."
+    if ($null -eq $incidents -or $null -eq $scopes) { return Pf $n "FAIL" "could not be read" $fix }
     $i = @($incidents | Where-Object { $_ }); $s = @($scopes | Where-Object { $_ })
     if ($i.Count -eq 0 -and $s.Count -eq 0) { return Pf $n "PASS" "no open incident, no raised flag" }
-    $what = @($i | ForEach-Object { "incident $($_.id) $($_.kind)" }) + @($s | ForEach-Object { "scope $($_.scope) $($_.state)" })
-    return Pf $n "WARNING" ($what -join "; ") "Do not start the baseline until reviewed: run -Action reconcile."
+    $crit = @($i | Where-Object { "$($_.severity)" -ne "HIGH" })
+    $what = @($i | ForEach-Object { "incident $($_.id) $($_.severity) $($_.kind)" }) + @($s | ForEach-Object { "scope $($_.scope) $($_.state)" })
+    if ($crit.Count -gt 0 -or $s.Count -gt 0) { return Pf $n "FAIL" ($what -join "; ") $fix }
+    return Pf $n "WARNING" ($what -join "; ") "Review before starting the baseline: run -Action reconcile."
 }
 # Windows Update active hours: both ends must be whole hours 0-23 and differ. They only keep Windows from restarting automatically inside
 # those hours; outside them, or for some updates, it may still restart.
@@ -382,7 +386,7 @@ function Run-Preflight {
         $probe = "import sqlite3,sys,json; c=sqlite3.connect('file:'+sys.argv[1].replace(chr(92),'/')+'?mode=ro',uri=True,timeout=10); " +
                  "q=c.execute('PRAGMA quick_check').fetchone()[0]; v=c.execute('SELECT MAX(version) FROM schema_version').fetchone()[0]; " +
                  "w=[dict(zip(('name','status','critical','last_success'),x)) for x in c.execute('SELECT name,status,critical,last_success FROM worker_health ORDER BY name')]; " +
-                 "i=[dict(zip(('id','kind'),x)) for x in c.execute('SELECT id,kind FROM incidents WHERE status=? ORDER BY id',('OPEN',))]; " +
+                 "i=[dict(zip(('id','kind','severity'),x)) for x in c.execute('SELECT id,kind,severity FROM incidents WHERE status=? ORDER BY id',('OPEN',))]; " +
                  "s=[dict(zip(('scope','state'),x)) for x in c.execute('SELECT scope,state FROM reconciliation_state WHERE state<>? ORDER BY scope',('HEALTHY',))]; " +
                  "print(json.dumps({'quick_check':q,'version':v,'workers':w,'incidents':i,'scopes':s}))"
         $out = ("" + (Native { & $Py -I -c $probe $db 2>&1 } | Select-Object -Last 1)).Trim()
@@ -759,13 +763,23 @@ if ($Action -eq "selftest") {
     Check-Cases "preflight: active hours" "ActiveHours-Verdict" $T.active
     Check-Cases "preflight: Binance reachability" "Ping-Verdict" $T.ping
     Check-Cases "preflight: database" "Database-Verdict" $T.database
+    $hi = [pscustomobject]@{ id = 1; kind = "EXIT_PROTECTION_UNVERIFIED"; severity = "HIGH" }
+    $cr = [pscustomobject]@{ id = 2; kind = "ORDER_UNRESOLVED"; severity = "CRITICAL" }
+    $fl = [pscustomobject]@{ scope = "orders"; state = "RECONCILIATION_REQUIRED" }
     $T.recon = @(@{ n = "nothing open"; a = @(@(), @()); e = "PASS" },
-                 @{ n = "open incident"; a = @(@([pscustomobject]@{ id = 1; kind = "ORDER_UNRESOLVED" }), @()); e = "WARNING" },
-                 @{ n = "raised flag"; a = @(@(), @([pscustomobject]@{ scope = "orders"; state = "RECONCILIATION_REQUIRED" })); e = "WARNING" },
-                 @{ n = "unreadable"; a = @($null, $null); e = "WARNING" })
+                 @{ n = "open HIGH incident"; a = @(@($hi), @()); e = "WARNING" },
+                 @{ n = "open CRITICAL incident"; a = @(@($cr), @()); e = "FAIL" },
+                 @{ n = "CRITICAL next to HIGH"; a = @(@($hi, $cr), @()); e = "FAIL" },
+                 @{ n = "incident without a severity"; a = @(@([pscustomobject]@{ id = 3; kind = "X" }), @()); e = "FAIL" },
+                 @{ n = "raised flag"; a = @(@(), @($fl)); e = "FAIL" },
+                 @{ n = "HIGH incident and raised flag"; a = @(@($hi), @($fl)); e = "FAIL" },
+                 @{ n = "unreadable"; a = @($null, $null); e = "FAIL" })
     Check-Cases "preflight: incidents and reconciliation flags" "Reconciliation-Verdict" $T.recon
     $j = '{"incidents":[],"scopes":[]}' | ConvertFrom-Json     # empty JSON lists must read as empty, not as unreadable (5.1 and 7)
     Check "preflight: empty incident lists from JSON pass" (Reconciliation-Verdict $j.incidents $j.scopes).status "PASS"
+    # the exit code is what stops -Step baseline
+    Check "preflight: a CRITICAL incident gives a failing exit code" (Preflight-ExitCode @(Reconciliation-Verdict @($cr) @())) 1
+    Check "preflight: a raised flag gives a failing exit code" (Preflight-ExitCode @(Reconciliation-Verdict @() @($fl))) 1
     Check-Cases "preflight: worker health" "Workers-Verdict" $T.workers
     Check-Cases "preflight: market data freshness" "Freshness-Verdict" $T.fresh
     $T.stored = @(@{ n = "engine down, stored PASS"; a = @($false, (Pf "worker health (database)" "PASS" "x")); e = "FAIL" },
@@ -840,6 +854,8 @@ if ($Action -eq "selftest") {
         @("ActiveHours-Verdict", '$valid.Count -ne 2', '$valid.Count -lt 1', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
         @("Database-Verdict", '"$($j.quick_check)" -ne "ok"', '$false', { (Run-Cases "Database-Verdict" $T.database).Count -gt 0 }),
         @("Reconciliation-Verdict", '$i.Count -eq 0 -and $s.Count -eq 0', '$i.Count -eq 0', { (Run-Cases "Reconciliation-Verdict" $T.recon).Count -gt 0 }),
+        @("Reconciliation-Verdict", '$crit.Count -gt 0 -or $s.Count -gt 0', '$crit.Count -gt 0', { (Run-Cases "Reconciliation-Verdict" $T.recon).Count -gt 0 }),
+        @("Reconciliation-Verdict", '-ne "HIGH"', '-eq "CRITICAL"', { (Run-Cases "Reconciliation-Verdict" $T.recon).Count -gt 0 }),
         @("Ping-Verdict", 'if ($ok)', 'if ($true)', { (Run-Cases "Ping-Verdict" $T.ping).Count -gt 0 }),
         @("Battery-Verdict", '$_ -in 1, 4, 5', '$_ -in 4, 5', { (Run-Cases "Battery-Verdict" $T.battery).Count -gt 0 }),
         @("Pause-Verdict", 'if ($left -lt $days)', 'if ($false)', { (Run-Cases "Pause-Verdict" $T.pause).Count -gt 0 }),

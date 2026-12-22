@@ -14,8 +14,9 @@ import tempfile
 import pytest
 
 from dewako.persistence.db import Database
-from dewako.safety.controller import SafetyController, TradingState
+from dewako.safety.controller import NotAuthorized, SafetyController, TradingState
 from bounded import KILLED_RC, WorkerHung, bound_all, pid_alive, run_isolated, run_process, wait_until_dead, watchdog, watchdog_mode, TestTimeout
+from dewako.reconciliation.manual import ManualReconciliation, Refused
 from hardening_helpers import *
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -267,9 +268,13 @@ def test_10_unrecoverable_ambiguity_creates_a_durable_incident_and_blocks_live()
     assert not safety.live_gate(exchange_id=eid, strategy_id="Trend AI", strategy_version="2.2").allowed
     worker(target, x, eid, "recover")                                               # a second restart does not duplicate the incident
     assert q(db, "SELECT COUNT(*) FROM incidents WHERE status='OPEN'") == 1
-    with pytest.raises(Exception):
-        safety.resolve_incident(1, {"username": "bob", "role": "TRADER"}, "I looked at it, fine")
-    safety.resolve_incident(1, ADMIN, "Verified on the exchange UI that the order never existed")
+    manual = ManualReconciliation(db, safety.audit, initial_cash=10_000.0)
+    with pytest.raises(NotAuthorized):
+        manual.resolve_incident(1, {"username": "bob", "role": "TRADER"}, "I looked at it, fine")
+    with pytest.raises(Refused):                                                   # a LIVE incident cannot be closed by hand at all
+        manual.resolve_incident(1, ADMIN, "Verified on the exchange UI that the order never existed")
+    assert q(db, "SELECT status FROM incidents") == "OPEN"
+    close_incident(db, 1)
     assert q(db, "SELECT status FROM incidents") == "RESOLVED"
 
 

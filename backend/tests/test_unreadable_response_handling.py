@@ -18,7 +18,8 @@ from dewako.exchanges.contract import RetryClass, normalize_error, order_evidenc
 from dewako.reconciliation.service import ReconciliationService
 from dewako.risk.state import RiskStateStore
 from dewako.safety.controller import LiveSwitch, NotAuthorized
-from hardening_helpers import ADMIN, FAKE_LIVE_ASK, FakeLive, decision, engine_for, make_live_ready, run, tmp_db
+from dewako.reconciliation.manual import ManualReconciliation, Refused
+from hardening_helpers import ADMIN, FAKE_LIVE_ASK, FakeLive, close_incident, decision, engine_for, make_live_ready, run, tmp_db
 
 SECRETS = ("FAKE-KEY-mN4pR8tV2w", "FAKEsigQ2rT6y", "FAKE-listen-Hb7Kd3Jw")
 
@@ -224,14 +225,18 @@ def test_an_unresolved_order_stays_blocked_until_valid_reconciliation_and_author
         run(eng.recover("LIVE"))                                                   # 3 inconclusive attempts: incident
     (inc,) = rows(db, "SELECT id FROM incidents WHERE status='OPEN'")
     # Unauthorised people and non-human actors cannot close it.
+    manual = ManualReconciliation(db, safety.audit, initial_cash=10_000.0)
     for actor in ({"user_id": 2, "username": "bob", "role": "TRADER"}, {"user_id": 3, "username": "system", "role": "ADMIN"},
                   {"user_id": 4, "username": "execution", "role": "ADMIN"}):
         with pytest.raises(NotAuthorized):
-            safety.resolve_incident(inc["id"], actor, "trying to close it without authority")
+            manual.resolve_incident(inc["id"], actor, "trying to close it without authority")
     with pytest.raises(ValueError):
-        safety.resolve_incident(inc["id"], ADMIN, "ok")                            # a written reason is required
-    # An ADMIN closing the incident does not settle the order: still blocked.
-    safety.resolve_incident(inc["id"], ADMIN, "investigating on the venue; order still unreadable")
+        manual.resolve_incident(inc["id"], ADMIN, "ok")                            # a written reason is required
+    with pytest.raises(Refused):                                                   # not even an ADMIN closes a LIVE incident by hand
+        manual.resolve_incident(inc["id"], ADMIN, "investigating on the venue; order still unreadable")
+    assert len(rows(db, "SELECT id FROM incidents WHERE status='OPEN'")) == 1
+    # A closed incident does not settle the order: still blocked.
+    close_incident(db, inc["id"])
     assert next_order(eng, "a").outcome == "BLOCKED"
     run(eng.recover("LIVE"))                                                       # still unreadable: a new incident opens
     assert len(rows(db, "SELECT id FROM incidents WHERE status='OPEN'")) == 1
@@ -247,9 +252,9 @@ def test_an_unresolved_order_stays_blocked_until_valid_reconciliation_and_author
     assert run(rec.run("fake"))["state"] == "HEALTHY"
     blocked = next_order(eng, "d")
     assert blocked.outcome == "BLOCKED" and "incident" in blocked.detail
-    # Only now: the ADMIN closes the incident and re-enables live (a failed run had blocked it).
+    # Only now: the incident is closed and the ADMIN re-enables live (a failed run had blocked it).
     (inc2,) = rows(db, "SELECT id FROM incidents WHERE status='OPEN'")
-    safety.resolve_incident(inc2["id"], ADMIN, "fill confirmed on the venue and booked once; reconciliation clean")
+    close_incident(db, inc2["id"])
     if safety.live_switch() is not LiveSwitch.ENABLED:
         safety.enable_live(ADMIN)
     ok = next_order(eng, "e")

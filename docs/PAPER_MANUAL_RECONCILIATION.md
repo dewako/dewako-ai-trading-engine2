@@ -5,8 +5,9 @@ Background: `docs/PAPER_ORDER_ID_REUSE_2026-12-22.md`. With only the paper excha
 replay accounting, the baseline or anything about live trading.
 
 ## Seeing them
-- `-Action preflight` has a check, "incidents and reconciliation flags". It is a **WARNING**, so it does not stop the baseline script.
-  Read it before starting a baseline.
+- `-Action preflight` has a check, "incidents and reconciliation flags". An open CRITICAL incident, a scope that is not HEALTHY, or
+  unreadable state is a **FAIL**, so `-Action testbot -Step baseline` writes nothing. An open HIGH incident alone is a WARNING.
+- `scripts/paper_ledger.py --write-baseline` refuses for the same reasons, so calling it directly does not get round the preflight.
 - `-Action reconcile` prints open incidents, raised flags, unresolved orders and accounting disagreements. It changes nothing.
 
 ## Closing them
@@ -38,4 +39,5 @@ service.
 - An order stuck in an unresolved state cannot be settled by this tool. While it exists, everything here is refused.
 - The flag check and the engine are not one lock. The service looks again after clearing and raises the flag again if something is
   unsettled; an order that is merely in flight at that instant can also raise it. Then run the clear step again.
-- `SafetyController.resolve_incident` (older, ADMIN-only, without these checks) still exists in code. No route or script calls it.
+- LIVE and non-PAPER incidents (for example `AUDIT_CHAIN_BROKEN`) have no way to be closed. The older unchecked
+  `SafetyController.resolve_incident` was removed. Such incidents keep the live gate closed; live trading is locked anyway.
