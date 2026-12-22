@@ -63,8 +63,9 @@ def accounting_problems(c, *, initial_cash: float, fee_rate: float, adapter: Opt
                 out.append(f"position {r['id']}: CLOSED with quantity {r['quantity']:g}")
         else:
             held[r["symbol"]] = held.get(r["symbol"], 0.0) + r["quantity"]
+    settled = ",".join("?" * len(SETTLED))
     for r in c.execute("SELECT v.order_id FROM risk_reservations v JOIN orders o ON o.id=v.order_id "
-                       "WHERE o.environment='PAPER' AND v.status='ACTIVE' ORDER BY v.order_id"):
+                       f"WHERE o.environment='PAPER' AND v.status='ACTIVE' AND o.state IN ({settled}) ORDER BY v.order_id", SETTLED):
         out.append(f"order {r['order_id']}: an ACTIVE risk reservation on a settled order")
     expected, fills = initial_cash, 0
     for r in c.execute("SELECT side, quantity, price, fee, fee_source FROM trades WHERE environment='PAPER'"):

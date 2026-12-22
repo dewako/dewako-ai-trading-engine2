@@ -124,16 +124,46 @@ def ledger(c: sqlite3.Connection, initial_cash: float = 10_000.0, fee_rate: floa
 
 
 def baseline_blockers(c: sqlite3.Connection) -> list[str]:
-    """Why a qualification baseline may not be written: an open incident that is not merely HIGH, or a reconciliation scope that is
-    not HEALTHY. The preflight says the same; this stops a direct --write-baseline as well. Unreadable state blocks too."""
+    """Why a qualification baseline may not be written: any open incident, or a reconciliation scope that is not HEALTHY. The preflight
+    says the same; this stops a direct --write-baseline as well. Unreadable state blocks too."""
     try:
         out = [f"incident {r['id']} {r['severity']} {r['kind']} is open"
-               for r in c.execute("SELECT id, kind, severity FROM incidents WHERE status='OPEN' AND severity<>'HIGH' ORDER BY id")]
+               for r in c.execute("SELECT id, kind, severity FROM incidents WHERE status='OPEN' ORDER BY id")]
         out += [f"reconciliation scope {r['scope']} is {r['state']}"
                 for r in c.execute("SELECT scope, state FROM reconciliation_state WHERE state<>'HEALTHY' ORDER BY scope")]
     except sqlite3.OperationalError as e:
         return [f"incidents and reconciliation state could not be read ({e})"]
     return out
+
+
+def accounting_blockers(c: sqlite3.Connection, report: dict, initial_cash: float, fee_rate: float = FEE_RATE) -> list[str]:
+    """Why the books do not allow a baseline. The cash check above is DEFERRED while a position is open, so the engine's full
+    consistency check (orders, trades, positions, reservations, cash) runs as well. A check that cannot run blocks."""
+    ch = report["accounting_check"]
+    out = [f"accounting check MISMATCH (difference {ch['difference']:+.4f})"] if ch["result"] == "MISMATCH" else []
+    try:
+        backend = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend")
+        if backend not in sys.path:
+            sys.path.insert(0, backend)
+        from dewako.reconciliation.manual import accounting_problems
+        out += accounting_problems(c, initial_cash=initial_cash, fee_rate=fee_rate)
+    except Exception as e:
+        out.append(f"the books could not be checked ({type(e).__name__}: {e})")
+    return out
+
+
+def write_new(path: str, content: str) -> None:
+    """Create `path` with all of `content` or not at all; an existing file is never replaced."""
+    tmp = f"{path}.{os.getpid()}.partial"
+    try:
+        with open(tmp, "x", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(tmp, path)          # fails if `path` exists
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def _covered(c: sqlite3.Connection, src_name: str, environment: str, has14: bool) -> str:
@@ -193,7 +223,7 @@ def main(argv=None) -> int:
     c = connect(a.db)
     r = ledger(c, a.initial_cash)
     if a.write_baseline:
-        blockers = baseline_blockers(c)
+        blockers = baseline_blockers(c) + accounting_blockers(c, r, a.initial_cash)
         if blockers:
             print("FAILED: the qualification baseline was not written: " + "; ".join(blockers))
             return 2
@@ -205,8 +235,7 @@ def main(argv=None) -> int:
             return 2
         extra = json.load(open(a.extra_json, encoding="utf-8-sig")) if a.extra_json else None
         base = dict(recorded_at_utc=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), git_sha=a.sha, ledger=r, extra=extra)
-        with open(a.write_baseline, "x", encoding="utf-8") as f:
-            json.dump(base, f, indent=1, default=str)
+        write_new(a.write_baseline, json.dumps(base, indent=1, default=str))
         print(f"baseline written: {a.write_baseline}")
     print(json.dumps(r, indent=1, default=str) if a.json else text(r))
     return 1 if r["accounting_check"]["result"] == "MISMATCH" else 0

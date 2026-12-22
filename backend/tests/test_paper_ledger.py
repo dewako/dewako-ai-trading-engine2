@@ -168,6 +168,7 @@ def _flag(db, state):
 
 @pytest.mark.parametrize("block,expected", [
     (lambda db: _incident(db, "CRITICAL"), "CRITICAL ORDER_UNRESOLVED is open"),
+    (lambda db: _incident(db, "HIGH"), "HIGH ORDER_UNRESOLVED is open"),
     (lambda db: _flag(db, "RECONCILIATION_REQUIRED"), "scope orders is RECONCILIATION_REQUIRED"),
     (lambda db: _flag(db, "FAILED"), "scope orders is FAILED"),
     (lambda db: _flag(db, "RECONCILING"), "scope orders is RECONCILING"),
@@ -178,13 +179,13 @@ def test_no_baseline_with_an_unresolved_reconciliation_issue(tmp_path, capsys, b
     block(db)
     out = tmp_path / "baseline.json"
     assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 2
-    assert not out.exists() and expected in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == [] and expected in capsys.readouterr().out      # no baseline and no partial file
     assert L.main(["--db", path]) == 0                                  # the read-only report still works
 
 
-@pytest.mark.parametrize("allow", [lambda db: _incident(db, "HIGH"), lambda db: _incident(db, "CRITICAL", "RESOLVED"),
+@pytest.mark.parametrize("allow", [lambda db: _incident(db, "HIGH", "RESOLVED"), lambda db: _incident(db, "CRITICAL", "RESOLVED"),
                                    lambda db: _flag(db, "HEALTHY")])
-def test_a_baseline_is_still_written_without_an_unresolved_critical_issue(tmp_path, allow):
+def test_a_baseline_is_still_written_without_an_open_issue(tmp_path, allow):
     db, path, ad, eng = setup_engine()
     trade(eng, ad, "b1", Side.BUY, 100.0)
     allow(db)
@@ -211,3 +212,55 @@ def test_the_preflight_database_probe_reports_incident_severity_and_raised_flags
     j = json.loads(r.stdout)
     assert [(i["severity"], i["kind"]) for i in j["incidents"]] == [("CRITICAL", "ORDER_UNRESOLVED")]
     assert j["scopes"] == [{"scope": "orders", "state": "RECONCILIATION_REQUIRED"}]
+
+
+@pytest.mark.parametrize("open_position", [False, True])
+@pytest.mark.parametrize("sql", [
+    "UPDATE paper_accounts SET cash=cash+5",
+    "UPDATE positions SET quantity=quantity+1",
+    "UPDATE orders SET filled=filled/2",
+    "UPDATE trades SET position_id=NULL",
+    "DELETE FROM paper_accounts",
+])
+def test_no_baseline_on_any_accounting_mismatch(tmp_path, capsys, sql, open_position):
+    """With a position open the ledger's own cash check is DEFERRED; the baseline must still be refused."""
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    if not open_position:
+        trade(eng, ad, "s1", Side.SELL, 101.0)
+    with db.tx() as c:
+        c.execute(sql)
+    out = tmp_path / "baseline.json"
+    assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 2
+    assert list(tmp_path.iterdir()) == []
+    assert "the qualification baseline was not written" in capsys.readouterr().out
+
+
+def test_a_consistent_book_with_an_open_position_still_gets_a_baseline(tmp_path):
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    out = tmp_path / "baseline.json"
+    assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 0
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.parametrize("step", ["fsync", "link"])
+def test_a_failed_write_leaves_no_baseline_and_no_partial_file(tmp_path, monkeypatch, step):
+    def fail(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(L.os, step, fail)
+    with pytest.raises(OSError):
+        L.write_new(str(tmp_path / "baseline.json"), "{}")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_direct_command_works_in_a_fresh_interpreter(tmp_path):
+    """The script finds the engine's consistency check by itself, as it must when the PowerShell script runs it."""
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    script = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "paper_ledger.py"
+    out = tmp_path / "baseline.json"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    r = subprocess.run([sys.executable, str(script), "--db", path, "--write-baseline", str(out), "--sha", "abc123"],
+                       capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert r.returncode == 0 and out.exists(), r.stdout + r.stderr

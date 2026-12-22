@@ -5,9 +5,10 @@ Background: `docs/PAPER_ORDER_ID_REUSE_2026-12-22.md`. With only the paper excha
 replay accounting, the baseline or anything about live trading.
 
 ## Seeing them
-- `-Action preflight` has a check, "incidents and reconciliation flags". An open CRITICAL incident, a scope that is not HEALTHY, or
-  unreadable state is a **FAIL**, so `-Action testbot -Step baseline` writes nothing. An open HIGH incident alone is a WARNING.
+- `-Action preflight` has a check, "incidents and reconciliation flags". Any open incident (HIGH or CRITICAL), a scope that is not
+  HEALTHY, or unreadable state is a **FAIL**, so `-Action testbot -Step baseline` writes nothing.
 - `scripts/paper_ledger.py --write-baseline` refuses for the same reasons, so calling it directly does not get round the preflight.
+  It also refuses on any accounting mismatch, including while a position is open. A refused or failed write leaves no file.
 - `-Action reconcile` prints open incidents, raised flags, unresolved orders and accounting disagreements. It changes nothing.
 
 ## Closing them

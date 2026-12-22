@@ -256,18 +256,16 @@ function Database-Verdict([string]$text) {
     if ($null -eq $j -or "$($j.quick_check)" -ne "ok") { return Pf $n "FAIL" "integrity check: '$($j.quick_check)'" "Do not start the baseline; send this output." }
     return Pf $n "PASS" "readable (read-only), integrity ok, schema version $($j.version)"
 }
-# Open incidents and raised reconciliation flags wait for a person (-Action reconcile). A CRITICAL incident, a raised flag or an
-# unreadable state is a FAIL, so no qualification baseline. Only a HIGH incident is a WARNING; any other severity counts as CRITICAL.
+# Open incidents and raised reconciliation flags wait for a person (-Action reconcile). Any open incident (HIGH or CRITICAL), any
+# raised flag, or an unreadable state is a FAIL, so no qualification baseline.
 function Reconciliation-Verdict($incidents, $scopes) {
     $n = "incidents and reconciliation flags"
     $fix = "Do not start the baseline: run -Action reconcile."
     if ($null -eq $incidents -or $null -eq $scopes) { return Pf $n "FAIL" "could not be read" $fix }
     $i = @($incidents | Where-Object { $_ }); $s = @($scopes | Where-Object { $_ })
     if ($i.Count -eq 0 -and $s.Count -eq 0) { return Pf $n "PASS" "no open incident, no raised flag" }
-    $crit = @($i | Where-Object { "$($_.severity)" -ne "HIGH" })
     $what = @($i | ForEach-Object { "incident $($_.id) $($_.severity) $($_.kind)" }) + @($s | ForEach-Object { "scope $($_.scope) $($_.state)" })
-    if ($crit.Count -gt 0 -or $s.Count -gt 0) { return Pf $n "FAIL" ($what -join "; ") $fix }
-    return Pf $n "WARNING" ($what -join "; ") "Review before starting the baseline: run -Action reconcile."
+    return Pf $n "FAIL" ($what -join "; ") $fix
 }
 # Windows Update active hours: both ends must be whole hours 0-23 and differ. They only keep Windows from restarting automatically inside
 # those hours; outside them, or for some updates, it may still restart.
@@ -511,8 +509,8 @@ if ($Action -eq "testbot") {
         $out = Join-Path $State ("qualification-baseline-{0}.json" -f (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ"))
         Ledger -More @("--write-baseline", $out, "--sha", $sha, "--extra-json", $tmp); $rc = $LASTEXITCODE
         Remove-Item $tmp -ErrorAction SilentlyContinue
-        if ($rc -eq 2) { Die "the baseline was not written" }
-        Ok "baseline recorded at commit $sha"; exit $rc
+        if ($rc -ne 0 -or -not (Test-Path -LiteralPath $out)) { Die "the baseline was not written: the 30-day count has NOT started" }
+        Ok "baseline recorded at commit $sha"; exit 0
     }
 
     # ---- start: verify, override, create, enable, verify again
@@ -767,7 +765,7 @@ if ($Action -eq "selftest") {
     $cr = [pscustomobject]@{ id = 2; kind = "ORDER_UNRESOLVED"; severity = "CRITICAL" }
     $fl = [pscustomobject]@{ scope = "orders"; state = "RECONCILIATION_REQUIRED" }
     $T.recon = @(@{ n = "nothing open"; a = @(@(), @()); e = "PASS" },
-                 @{ n = "open HIGH incident"; a = @(@($hi), @()); e = "WARNING" },
+                 @{ n = "open HIGH incident"; a = @(@($hi), @()); e = "FAIL" },
                  @{ n = "open CRITICAL incident"; a = @(@($cr), @()); e = "FAIL" },
                  @{ n = "CRITICAL next to HIGH"; a = @(@($hi, $cr), @()); e = "FAIL" },
                  @{ n = "incident without a severity"; a = @(@([pscustomobject]@{ id = 3; kind = "X" }), @()); e = "FAIL" },
@@ -779,6 +777,7 @@ if ($Action -eq "selftest") {
     Check "preflight: empty incident lists from JSON pass" (Reconciliation-Verdict $j.incidents $j.scopes).status "PASS"
     # the exit code is what stops -Step baseline
     Check "preflight: a CRITICAL incident gives a failing exit code" (Preflight-ExitCode @(Reconciliation-Verdict @($cr) @())) 1
+    Check "preflight: a HIGH incident gives a failing exit code" (Preflight-ExitCode @(Reconciliation-Verdict @($hi) @())) 1
     Check "preflight: a raised flag gives a failing exit code" (Preflight-ExitCode @(Reconciliation-Verdict @() @($fl))) 1
     Check-Cases "preflight: worker health" "Workers-Verdict" $T.workers
     Check-Cases "preflight: market data freshness" "Freshness-Verdict" $T.fresh
@@ -854,8 +853,7 @@ if ($Action -eq "selftest") {
         @("ActiveHours-Verdict", '$valid.Count -ne 2', '$valid.Count -lt 1', { (Run-Cases "ActiveHours-Verdict" $T.active).Count -gt 0 }),
         @("Database-Verdict", '"$($j.quick_check)" -ne "ok"', '$false', { (Run-Cases "Database-Verdict" $T.database).Count -gt 0 }),
         @("Reconciliation-Verdict", '$i.Count -eq 0 -and $s.Count -eq 0', '$i.Count -eq 0', { (Run-Cases "Reconciliation-Verdict" $T.recon).Count -gt 0 }),
-        @("Reconciliation-Verdict", '$crit.Count -gt 0 -or $s.Count -gt 0', '$crit.Count -gt 0', { (Run-Cases "Reconciliation-Verdict" $T.recon).Count -gt 0 }),
-        @("Reconciliation-Verdict", '-ne "HIGH"', '-eq "CRITICAL"', { (Run-Cases "Reconciliation-Verdict" $T.recon).Count -gt 0 }),
+        @("Reconciliation-Verdict", '$i.Count -eq 0 -and $s.Count -eq 0', '$s.Count -eq 0', { (Run-Cases "Reconciliation-Verdict" $T.recon).Count -gt 0 }),
         @("Ping-Verdict", 'if ($ok)', 'if ($true)', { (Run-Cases "Ping-Verdict" $T.ping).Count -gt 0 }),
         @("Battery-Verdict", '$_ -in 1, 4, 5', '$_ -in 4, 5', { (Run-Cases "Battery-Verdict" $T.battery).Count -gt 0 }),
         @("Pause-Verdict", 'if ($left -lt $days)', 'if ($false)', { (Run-Cases "Pause-Verdict" $T.pause).Count -gt 0 }),
@@ -870,6 +868,7 @@ if ($Action -eq "selftest") {
     foreach ($m in $M) { Check "preflight mutation caught: $($m[0]) [$($m[1].Substring(0, [Math]::Min(40, $m[1].Length)))]" (Mutant-Killed $m[0] $m[1] $m[2] $m[3]) $true }
     $b0 = $src.IndexOf('if ($Step -eq "baseline")')
     $bl = $src.Substring($b0, $src.IndexOf('"--write-baseline"', $b0) - $b0)
+    Check "baseline is reported only after a zero exit code and an existing file" ($src.Contains('if ($rc -ne 0 -or -not (Test-Path -LiteralPath $out)) { Die')) $true
     Check "baseline runs preflight first and stops on FAIL" ($bl.Contains("Run-Preflight") -and ($bl -match 'if \(\$pf\.exit\) \{ Die')) $true
     # 17 Dec 2026: the baseline hung at 100% CPU and 7 GB because run-log lines went into ConvertTo-Json -Depth 8 straight from Get-Content
     # (Windows PowerShell 5.1). This check uses -Depth 2, so it stays small even if Tail-Lines regresses.
