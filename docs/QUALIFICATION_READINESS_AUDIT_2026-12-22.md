@@ -21,7 +21,7 @@ These record decisions; they approve no baseline start and change no code, state
    0.24% minimum round-trip floor. The 0.24% is a **minimum, not a realistic upper bound**, and six observed fills cannot calibrate slippage.
 4. **Stress:** the existing 2x cost-stress gate is retained. The fixed-fee stress (spread and slippage scaled, fee held at 0.10%) is approved
    for *future* implementation; it is not implemented here. Any change to replay fee accounting needs a separate approval.
-5. **#49's actual exit fill stays UNVERIFIED** until the laptop evidence (section 1) is collected and reviewed.
+5. **#49's actual exit fill stays UNVERIFIED** until the laptop evidence (section 1) is collected and reviewed. *Collected 22 Dec 16:30; see section 1.*
 
 Authorization state: PR #54 merge pending (revised here); baseline start not approved; live trading locked.
 
@@ -29,26 +29,23 @@ Authorization state: PR #54 merge pending (revised here); baseline start not app
 
 | Item | Evidence | Status |
 |---|---|---|
-| #49 row | `CLOSED`, quantity 0.0, realized P&L -7.354552, `fees_charged` 1.803119, opened 2026-12-20T21:00:07Z, closed 22:00:06Z | PASS (observed) |
-| Close time vs engine log | log `02:00:06,355 ... bot plumbing-test bar 2026-12-20T21:00:00+00:00: EXECUTED` (Dubai time) = 22:00:06 UTC, 20 ms from the DB close | PASS (observed) |
-| Counts | 110 orders, 110 trades, 55 positions, all 55 `CLOSED` (55 x 2 = 110): no duplicate or orphan | PASS (observed) |
-| Incident | one row ever: id 1 `EXIT_PROTECTION_UNVERIFIED`, created 21:06:42Z, `RESOLVED` 21:06:53Z by `exit_monitor`, "2 consecutive cycles with every position verified" | PASS (observed) |
-| #49's own exit fill and orders | **not displayed**: the pasted output held only the last six orders and trades | UNVERIFIED (direct); see below |
+| #49 row | `CLOSED`, quantity 0.0, realized P&L -7.354552, `fees_charged` 1.803119, opened 2026-12-20T21:00:07Z, closed 22:00:06Z | observed |
+| Entry | order 97 `FILLED`, trade 97: BUY 0.58489 at 1546.162695, fee 0.904335 `REPORTED` | **VERIFIED** |
+| Exit | order 98 `FILLED` (intent `EXIT`), trade 98: SELL 0.58489 at 1536.67128, fee 0.898784 `REPORTED`, 2026-12-20T22:00:06Z | **VERIFIED** |
+| Arithmetic | (1536.67128 - 1546.162695) x 0.58489 - 1.803119 = -7.354552; the two fees sum to `fees_charged` | matches |
+| Exit record | `position_exits`: `COMPLETE`, remaining 0.0, reconciliation `CLEAR`; events `POSITION_OPENED`, `POSITION_CLOSED` | observed |
+| Exit reason | **`UNSPECIFIED`**, as recorded | the database does not say what triggered the exit; no scheduled exit is claimed as confirmed |
+| Counts | 110 orders, 110 trades, 55 positions | observed |
+| Incident | one row ever: id 1 `EXIT_PROTECTION_UNVERIFIED`, created 21:06:42Z, `RESOLVED` 21:06:53Z by `exit_monitor` | observed |
+| Loss streak | `bot_risk_state` has one row: `plumbing-test`, 2 losses; no row for Dewako ETH 1.0 | observed |
 
-Inferred exit price (not observed). For the two closed positions whose exit fills were displayed, `(exit - entry) x quantity - fees_charged`
-reproduces `realized_pnl` exactly (#55: -0.609745; #53: +0.078108). Applied to #49 (quantity 0.58489, entry 1546.162695) it gives an exit near
-**1536.67**, above the stop 1514.88, which fits the scheduled time exit seen in the log and not a stop-out. This is arithmetic on stored
-numbers, not an observation of the fill.
+Source: read-only query (`mode=ro`, `query_only`) run by the owner on `DESKTOP-SUCHEI6`, pasted 22 Dec 2026 16:30 Asia/Dubai. The fill was
+earlier inferred as about 1536.67 from the position row; the observed fill is 1536.67128. The sell price is above the stored stop 1514.88.
+Code fact, not a conclusion about this exit: `execution/exit_tracking.py` records a reason only when the signal id has the exit monitor's
+form `exit:<position>:<REASON>:<n>`, and otherwise stores `UNSPECIFIED`.
 
-To observe #49's fill (read-only; `mode=ro` plus `query_only`), run on the laptop and paste the output:
-```sql
-select id, order_id, side, quantity, price, fee, fee_source, created_at from trades where position_id=49;
-select * from orders where id in (select order_id from trades where position_id=49);
-select * from execution_intents where id in (select intent_id from orders where id in (select order_id from trades where position_id=49));
-select * from position_exits where position_id=49;      -- column name unverified; paste the error if it differs
-select * from bot_risk_state;
-```
-Expected if consistent: two trades for #49 (a BUY of 0.58489 at 1546.162695 and a SELL of 0.58489), order ids 97 and 98, both `FILLED`.
+The paper order ids were `P75` (entry) and `P1` (exit): the paper exchange's counter restarted between them. See
+`PAPER_ORDER_ID_REUSE_2026-12-22.md`.
 
 ## 2. Every use of `consecutive_losses`
 
@@ -148,8 +145,8 @@ nothing about the distribution; it only shows the 0.01% floors are not conservat
 Booking the replay's fees on positions would change replay outcomes (loss-streak latches) and stored Stage 3 runs, so it stays an owner decision.
 
 ## 6. Still open
-* #49's own exit fill and orders (query in section 1): UNVERIFIED until the laptop output is collected and reviewed; required before baseline approval.
-* Changing replay fee accounting (booking fees on replayed positions and the replay's loss streak): separate owner approval.
+* #49's own exit fill and orders: collected and VERIFIED (section 1); the recorded exit reason stays `UNSPECIFIED`.
+* Changing replay fee accounting (booking fees on replayed positions and the replay's loss streak): **separately deferred, not a baseline blocker** (owner, 22 Dec 2026); it needs its own approval.
 * Implementing the fixed-fee stress and the separate spread/slippage reporting: future work, needs its own change and tests.
 * Baseline approval (not given); a fresh preflight and `verify` on the day.
 * The two unexplained blue screens (17 Dec) remain a documented operational risk.

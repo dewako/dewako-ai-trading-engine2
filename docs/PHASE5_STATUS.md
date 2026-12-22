@@ -135,5 +135,5 @@ does not authorise live trading, which stays LOCKED.
 ## Phase 5 acceptance
 **NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
 the accounting review, if approved), verifies status and the test bot, and records the baseline. Owner decisions: (1) the Phase 4 re-qualification
-evidence was ACCEPTED on 21 Dec 2026 (research foundation only; see `PHASE4_REQUALIFICATION_DECISION.md`); (2) replay fees (limitation 1) is
-still open. Linux: decided 9 Dec 2026 (deferred).
+evidence was ACCEPTED on 21 Dec 2026 (research foundation only; see `PHASE4_REQUALIFICATION_DECISION.md`); (2) replay fee accounting
+(limitation 1) is **separately deferred and is not a baseline blocker** (22 Dec 2026); changing it needs its own approval. Linux: decided 9 Dec 2026 (deferred).
