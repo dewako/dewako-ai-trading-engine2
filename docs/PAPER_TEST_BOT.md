@@ -53,12 +53,12 @@ All from the repo's `scripts\windows` folder; `-Step report` is the default and 
    test bot's losses.
 
 **Owner clarification, 22 Dec 2026 (supersedes the order of steps 4 and 7 where they differ).** Criteria 1 to 3 were met before any
-qualification baseline existed (55 round trips; restart with open position #49 recovered, and #49 closed at its scheduled exit) and are
+qualification baseline existed (55 round trips; restart with open position #49 recovered, and #49 later closed; its recorded exit reason is `UNSPECIFIED`) and are
 accepted as historical functional evidence only. They count **zero days** toward the 30-day qualification and do not replace continuous
 monitoring during it. No test-bot trading is required after the baseline only to repeat them; the test bot stays stopped unless the owner
 decides otherwise. Criterion 4 is checked inside the qualification window. The test bot's fees stay in the shared PAPER account (cash
-9,905.32, peak 10,019.21 at the time of audit) and the baseline is taken in place without a reset. #49's own exit fill is still UNVERIFIED
-until the read-only laptop query in the audit is collected.
+9,905.32, peak 10,019.21 at the time of audit) and the baseline is taken in place without a reset. #49's exit fill (SELL 0.58489 at
+1536.67128) was verified from the laptop database on 22 Dec 2026.
 
 ## Fees in the engine's books (found 1 Dec 2026; PR #47 with migration 13; provenance and legacy handling: migration 14)
 Before migration 13, `positions.realized_pnl` was before fees and `trades.fee` was always 0, while the paper wallet was charged 0.1% per
