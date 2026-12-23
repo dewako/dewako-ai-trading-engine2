@@ -11,7 +11,7 @@ Live trading: LOCKED. Testnet: not enabled. Phase 6: not started. Nothing here i
   only), with the documented limitations and no claim of independent assurance.** The F1-F7 evidence mapping and the exact CI commit references
   are in `PHASE4_REQUALIFICATION_DECISION.md`.
 - **Phase 5 (Paper trading):** Stage 3 research foundation passed. Operational paper qualification (below) was **approved on 23 Dec 2026**;
-  its start is recorded in `PAPER_QUALIFICATION_BASELINE_2026-12-23.md` (PENDING until the baseline file is written).
+  it is **in progress** from 23 Dec 2026 to 22 Jan 2027 (`PAPER_QUALIFICATION_BASELINE_2026-12-23.md`).
 
 ## What paper qualification requires (owner-approved, 1 Dec 2026)
 The 30 days start only after a successful read-only `-Action preflight` (owner-approved 9 Dec 2026; the baseline step runs it again and refuses on any FAIL) and when `-Action testbot -Step baseline` has written `paper-state\qualification-baseline-<UTC>.json` after `-Action setup`,
