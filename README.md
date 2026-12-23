@@ -63,6 +63,10 @@ Phase 2 stores candles with publication time and revisions, so `as_of` queries c
 Demo figures are simulated. Historical or simulated performance does not predict future results.
 
 
+## Status (2026-12-23)
+Phase 5 paper qualification: in progress since 23 Dec 2026, NOT ACCEPTED; see `docs/PAPER_QUALIFICATION_BASELINE_2026-12-23.md`.
+Live trading is LOCKED.
+
 ## Status (2026-12-09)
 Phase 5 paper qualification: NOT ACCEPTED, not started; see `docs/PHASE5_STATUS.md`. Live trading is LOCKED.
 

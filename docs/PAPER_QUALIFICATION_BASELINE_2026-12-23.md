@@ -3,11 +3,14 @@
 Status: **in progress** since 23 Dec 2026 15:46:08 Asia/Dubai. Not passed: acceptance is assessed after the window ends.
 Live trading: LOCKED. This record changes no code, configuration, limit or state.
 
-## Owner approval (23 Dec 2026, 15:44 Asia/Dubai, verbatim)
+## Owner approval (23 Dec 2026, 15:44 Asia/Dubai, full message)
 > I approve the qualification baseline under the existing Phase 5 rules, subject to the documented limitations.
 > I accept the Chrome preflight warning, the two unexplained blue screens, the opening drawdown of approximately 1.14%, and the possibility of zero strategy trades.
 > This approval is for operational paper qualification only. A zero-trade run must not be interpreted as validation of execution quality, profitability, or readiness for live trading.
 > Preserve all existing accounting, risk state, strategy parameters and historical records.
+> Before starting, rerun preflight, verify and reconciliation if the evidence is no longer current.
+> Prepare the documentation-only baseline PR and report the exact opening state, qualification start and end timestamps, and acceptance criteria.
+> Do not merge the PR or enable live trading without separate approval.
 
 ## Qualification window
 | Item | Value |
@@ -50,21 +53,41 @@ exposure 70%, max open positions 5, max correlated risk 8%, max daily loss 3%, m
 30 min, min confidence 0.5, stop loss required. PAPER override for the disabled `plumbing-test` only: 50 losses, 0 cooldown.
 Fees: all 110 trades `REPORTED`.
 
-## Acceptance criteria (existing Phase 5 rules, unchanged)
-1. No unexplained stop, and no gap over 255 minutes without a bot decision without an owner decision recorded here. A restart inside the
-   window is recorded as an event; it does not reset the clock.
-2. Every Dewako ETH 1.0 candle in the window is evaluated and matches the backtest: `-Action verify` shows only MATCH, NEAR, or MISSED /
-   NOT_EVALUATED with an explanation recorded here. Any MISMATCH fails it. `verify` exits 0 when candles are MISSED, so read its rows.
-3. The test-bot criteria in `PAPER_TEST_BOT.md`: criteria 1-3 are accepted as historical functional evidence (zero qualification days);
-   Dewako ETH 1.0 unaffected is checked inside the window by criterion 2.
+## Acceptance criteria (existing Phase 5 rules, quoted; this record changes none)
+From `PHASE5_STATUS.md` (owner-approved 1 Dec 2026):
+
+> Pass needs: no unexplained stop and no gap over 255 minutes without a bot decision; every Dewako ETH 1.0 candle
+> evaluated and matching the backtest (`-Action verify`: only MATCH, NEAR or explained MISSED/NOT_EVALUATED); the test bot's criteria in
+> `PAPER_TEST_BOT.md` (at least 20 round trips, cash reconciled to the cent, one restart with an open test position recovered, Dewako ETH 1.0
+> unaffected).
+
+The same paragraph says a restart inside the 30 days is an event recorded in the period, not a reason to reset the clock. The owner
+clarification of 22 Dec 2026 (same file) accepts the first three test-bot criteria as historical functional evidence only (zero
+qualification days). The fourth, Dewako ETH 1.0 unaffected, is checked inside the window. `PAPER_TEST_BOT.md` words it as: `-Action verify`
+shows only MATCH (or the known MISSED) for its candles; its loss streak is untouched by the test bot's losses.
 
 ## Accepted limitations
 - Two unexplained blue screens (17 Dec 2026).
 - Zero strategy trades is possible. A run with no trades shows operation and "no setup" decisions only. It does **not** validate entries,
   exits, fills, stops or fees of Dewako ETH 1.0, profitability, or readiness for live trading.
 - Windows Update is paused until 2027-01-27 10:58 UTC, a few days after the expected end.
-- Preflight does not report a `READY_LIVE_BLOCKED` startup.
+- Preflight passes a `READY_LIVE_BLOCKED` startup without a warning; the state appears only in the text of that PASS line.
 - The high-impact news blackout is `NOT_ENFORCED` (no event calendar source); the time stop is disabled by configuration.
+
+## Open verification limits (not criteria and not waivers; no rule is changed)
+The owner's approval above predates this list, so it does not record acceptance of these points.
+- **POSITION is unresolved.** While the bot holds a position, `verify` reports the candle as POSITION. The quoted rule does not list
+  POSITION, and no owner decision says how to treat it. It is not decided here.
+- **Exits are not compared.** `verify` compares entry decisions only, not exits, stops or position management.
+- **A trailing outage can be missed.** `verify` checks from the first to the last logged candle. Candles missing after the last logged one
+  are not reported as MISSED.
+- **End-of-window coverage must be checked by hand.** The rule covers every candle, so the final `verify` rows must reach the candle that
+  opens 2027-01-22 04:00 UTC (closes 08:00 UTC). Its summary line does not show this. `verify` also exits 0 when candles are MISSED.
+- **No final accounting reconciliation.** The cash criterion was met before the window. The existing rules require no new reconciliation at
+  the end, so a pass does not show that the accounts still reconcile then.
+- **Zero trades.** A run with no trades shows operation and "no setup" decisions only.
+- **MISSED wording differs.** `PHASE5_STATUS.md` allows explained MISSED/NOT_EVALUATED; `PAPER_TEST_BOT.md` says the known MISSED. Neither
+  says who decides that something is explained.
 
 ## During the window
 No `-Action setup`, `git pull`, limit change, parameter change or balance reset on the laptop. Restarts, outages and interventions are

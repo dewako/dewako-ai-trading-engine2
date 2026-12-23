@@ -30,6 +30,9 @@ inside it. The baseline is taken in place: historical balances, peak equity and 
 wording only and did not itself approve the baseline; the owner approved it on 23 Dec 2026.
 
 ## Evidence held (and what it is not)
+The table below is as written on 9 Dec 2026 and is not updated row by row. Since then the owner has run `-Action setup`, the test bot and
+the ledger report on the laptop; that later evidence is in `PAPER_QUALIFICATION_BASELINE_2026-12-23.md`.
+
 | Item | Evidence | Not shown |
 |---|---|---|
 | Old-code paper run 13 Nov - 9 Dec on the owner's laptop | owner-pasted logs: candles on time, outages recovered by themselves; 25 Nov external kill (9 min); 27-28 Nov freeze (18 h, 3 candles never evaluated, no alarm) | it ran code before #42-#47, so it does not count toward qualification |
