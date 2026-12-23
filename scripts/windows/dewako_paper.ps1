@@ -1,6 +1,7 @@
 # Dewako ETH 1.0 - PAPER run on this PC (simulated money only; live trading stays LOCKED; no exchange keys are used or asked for).
 #
 #   First time / update:   powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action setup
+#                          (from PowerShell opened with "Run as administrator", as the Windows user that runs the bot)
 #   Check on it:           powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action status
 #   Stop it:               powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action stop
 #   Live vs backtest:      powershell -ExecutionPolicy Bypass -File .\dewako_paper.ps1 -Action verify   (read-only)
@@ -348,6 +349,34 @@ function Stored-Verdict([bool]$engineUp, $verdict) {
     if ($engineUp) { return $verdict }
     return Pf $verdict.check "FAIL" "no running engine: the stored values are not current" "Start the 'Dewako Paper' task in Task Scheduler, then run -Action preflight again."
 }
+# Both scheduled tasks must exist and be enabled, or nothing starts the engine at logon or brings it back. A task disabled while it
+# runs still says Running, so Settings.Enabled is read as well. Missing and unreadable look the same, and both fail.
+function Task-Problem([string]$name, $task) {
+    if ($null -eq $task) { return "'$name' is missing or unreadable" }
+    if (-not $task.Settings.Enabled -or "$($task.State)" -eq "Disabled") { return "'$name' is disabled" }
+    if ("$($task.State)" -notin @("Ready", "Running", "Queued")) { return "'$name' has state '$($task.State)'" }
+    return ""
+}
+function Tasks-Verdict($engineTask, $watchTask) {
+    $n = "scheduled tasks"
+    $bad = @((Task-Problem "Dewako Paper" $engineTask), (Task-Problem "Dewako Paper Watchdog" $watchTask) | Where-Object { $_ })
+    if ($bad.Count -eq 0) { return Pf $n "PASS" "engine task and watchdog are registered and enabled" }
+    return Pf $n "FAIL" ($bad -join "; ") "Open PowerShell with Run as administrator and run -Action setup."
+}
+# After -Action stop: only a watchdog that is still enabled can start the engine again.
+function Stop-Report($watchTask) {
+    if ($null -eq $watchTask) { return Pf "stop" "WARNING" "engine stop requested; the watchdog task was not found, so its state is NOT confirmed (check Task Scheduler)" }
+    if ($watchTask.Settings.Enabled -or "$($watchTask.State)" -ne "Disabled") {
+        return Pf "stop" "FAIL" "the watchdog is still ENABLED (it could not be disabled): it can start the engine again within 5 minutes. Open PowerShell with Run as administrator and run -Action stop again."
+    }
+    return Pf "stop" "PASS" "stopped; the watchdog is disabled (both tasks stay registered; -Action setup starts and re-enables them)"
+}
+function Is-Elevated { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+# Setup stops the engine and then replaces the scheduled tasks, which needs administrator rights: ask for them before anything changes.
+function Setup-Refusal([bool]$elevated) {
+    if ($elevated) { return "" }
+    return "setup needs administrator rights (it replaces the scheduled tasks). Nothing was changed and the engine was not stopped. Open PowerShell with Run as administrator, as the same Windows user, and run -Action setup again."
+}
 function Preflight-ExitCode($results) { if (@($results | Where-Object { $_.status -eq "FAIL" }).Count) { return 1 } else { return 0 } }
 
 # The probes. Each reads only; any error becomes a WARNING or FAIL result, never an exception.
@@ -368,6 +397,7 @@ function Run-Preflight {
     else { $r.Add((Pf "pending restart" "PASS" "no restart required by Windows Update or component servicing (a scheduled restart is not detectable beyond this)")) }
     $pfro = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations
     if ($pfro) { $r.Add((Pf "pending file operations" "WARNING" "files are waiting to be replaced at the next restart (often harmless)" $rebootFix)) }
+    $r.Add((Tasks-Verdict (Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue) (Get-ScheduledTask -TaskName $Watch -ErrorAction SilentlyContinue)))
     $procs = @(Engine-Procs)
     if ($procs.Count -eq 0) { $r.Add((Pf "engine process" "FAIL" "no engine process" "Start the 'Dewako Paper' task in Task Scheduler, then run -Action status.")) }
     else { $r.Add((Pf "engine process" "PASS" "$($procs.Count) process(es) (the venv launcher and the engine)")) }
@@ -868,6 +898,26 @@ if ($Action -eq "selftest") {
     foreach ($m in $M) { Check "preflight mutation caught: $($m[0]) [$($m[1].Substring(0, [Math]::Min(40, $m[1].Length)))]" (Mutant-Killed $m[0] $m[1] $m[2] $m[3]) $true }
     $b0 = $src.IndexOf('if ($Step -eq "baseline")')
     $bl = $src.Substring($b0, $src.IndexOf('"--write-baseline"', $b0) - $b0)
+    function Fake-Task([string]$state, [bool]$enabled) { [pscustomobject]@{ State = $state; Settings = [pscustomobject]@{ Enabled = $enabled } } }
+    $up = Fake-Task "Running" $true; $idle = Fake-Task "Ready" $true; $off = Fake-Task "Disabled" $false
+    $T.tasks = @(@{ n = "both fine"; a = @($up, $idle); e = "PASS" },
+                 @{ n = "watchdog disabled"; a = @($up, $off); e = "FAIL" },
+                 @{ n = "engine task disabled while running"; a = @((Fake-Task "Running" $false), $idle); e = "FAIL" },
+                 @{ n = "engine task disabled"; a = @($off, $idle); e = "FAIL" },
+                 @{ n = "watchdog missing"; a = @($up, $null); e = "FAIL" },
+                 @{ n = "engine task missing"; a = @($null, $idle); e = "FAIL" },
+                 @{ n = "both missing"; a = @($null, $null); e = "FAIL" },
+                 @{ n = "unknown state"; a = @($up, (Fake-Task "Unknown" $true)); e = "FAIL" })
+    Check-Cases "preflight: scheduled tasks" "Tasks-Verdict" $T.tasks
+    $T.stop = @(@{ n = "disabled"; a = @(,$off); e = "PASS" }, @{ n = "still enabled"; a = @(,$idle); e = "FAIL" },
+                @{ n = "running and disabled"; a = @(,(Fake-Task "Running" $false)); e = "FAIL" }, @{ n = "not found"; a = @(,$null); e = "WARNING" })
+    Check-Cases "stop: what is reported about the watchdog" "Stop-Report" $T.stop
+    Check "setup: refused without administrator rights" ((Setup-Refusal $false) -like "*Nothing was changed*") $true
+    Check "setup: allowed with administrator rights" (Setup-Refusal $true) ""
+    $su = $src.LastIndexOf('$refusal = Setup-Refusal (Is-Elevated)'); $sd = $src.LastIndexOf('if ($refusal) { Die $refusal }')
+    Check "setup checks its rights before it syncs the repo or stops the engine" (($su -gt 0) -and ($sd -gt $su) -and ($sd -lt $src.LastIndexOf('git fetch --quiet origin')) -and ($sd -lt $src.LastIndexOf('-Action stop -Root $Root'))) $true
+    Check "preflight includes the scheduled tasks" ($src -match '\$r\.Add\(\(Tasks-Verdict \(Get-ScheduledTask -TaskName \$Task') $true
+    Check "stop reports from the task state after trying to disable it" ($src.Contains('$rep = Stop-Report (Get-ScheduledTask -TaskName $Watch') -and $src.Contains('if ($rep.status -eq "FAIL") { Die')) $true
     Check "baseline is reported only after a zero exit code and an existing file" ($src.Contains('if ($rc -ne 0 -or -not (Test-Path -LiteralPath $out)) { Die')) $true
     Check "baseline runs preflight first and stops on FAIL" ($bl.Contains("Run-Preflight") -and ($bl -match 'if \(\$pf\.exit\) \{ Die')) $true
     # 17 Dec 2026: the baseline hung at 100% CPU and 7 GB because run-log lines went into ConvertTo-Json -Depth 8 straight from Get-Content
@@ -890,6 +940,13 @@ if ($Action -eq "selftest") {
             Check "watchdog repeats indefinitely" "$($t.Triggers[0].Repetition.Duration)" ""
             Check "watchdog runs this script's watchdog action" ($t.Actions[0].Arguments -like "*-Action watchdog*") $true
             Check "watchdog cannot pile up" "$($t.Settings.MultipleInstances)" "IgnoreNew"
+            # the verdicts on real task objects, not only on stand-ins
+            Check "preflight: real enabled task passes" (Tasks-Verdict $t $t).status "PASS"
+            Check "stop: real enabled watchdog is reported as still armed" (Stop-Report $t).status "FAIL"
+            Disable-ScheduledTask -TaskName $tn | Out-Null
+            $td = Get-ScheduledTask -TaskName $tn
+            Check "preflight: real disabled task fails" (Tasks-Verdict $td $td).status "FAIL"
+            Check "stop: real disabled watchdog is reported as disabled" (Stop-Report $td).status "PASS"
         } catch { Write-Host "FAIL  watchdog task registration: $($_.Exception.Message)"; $fail++ }
         finally { Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue }
     }
@@ -901,7 +958,9 @@ if ($Action -eq "selftest") {
 if ($Action -eq "stop") {
     Disable-ScheduledTask -TaskName $Watch -ErrorAction SilentlyContinue | Out-Null      # or it would start the app again within 5 minutes
     Stop-Engine
-    Ok "stopped; the watchdog is disabled (both tasks stay registered; -Action setup starts and re-enables them)"
+    $rep = Stop-Report (Get-ScheduledTask -TaskName $Watch -ErrorAction SilentlyContinue)
+    if ($rep.status -eq "FAIL") { Die $rep.detail }
+    if ($rep.status -eq "WARNING") { Warn $rep.detail } else { Ok $rep.detail }
     exit 0
 }
 
@@ -948,6 +1007,8 @@ if ($Action -eq "status") {
 }
 
 # ------------------------------------------------------------------------------------------------------------- setup
+$refusal = Setup-Refusal (Is-Elevated)
+if ($refusal) { Die $refusal }
 Say "1/8 checking git and Python"
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Die "git is not installed. Install it from https://git-scm.com/download/win, reopen PowerShell, run this again." }
 $base = $null
