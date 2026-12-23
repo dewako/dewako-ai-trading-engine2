@@ -36,6 +36,7 @@ from dewako.market_data.store import CandleStore
 from dewako.market_data.timeframes import SECONDS
 from dewako.risk.engine import RiskLimits
 from dewako.risk.controls import control_status
+from dewako.reconciliation.manual import ManualReconciliation, Refused
 from dewako.runtime.bot_service import BotError
 from dewako.services.credentials import CredentialVault, VaultError
 from dewako.strategies import base as strategy_base
@@ -255,6 +256,52 @@ def safety_status(actor: dict = Depends(permission("read")), rt: Runtime = Depen
 
 class Reason(BaseModel):
     reason: str = Field(min_length=3, max_length=300)
+
+
+def _manual_reconciliation(request: Request, rt: Runtime) -> ManualReconciliation:
+    application = getattr(request.app.state, "application", None)
+    if application is None:
+        raise HTTPException(503, "the engine is not running")
+    return ManualReconciliation(rt.db, rt.audit, initial_cash=application.config.paper_balance, adapter=application.adapters.get("paper"),
+                                live_configured=lambda: any(a.environment == "LIVE" for a in application.adapters.values()))
+
+
+def _manual(call) -> dict:
+    try:
+        call()
+    except NotAuthorized as e:
+        raise HTTPException(403, str(e))
+    except Refused as e:
+        raise HTTPException(409, {"refused": e.reasons})
+    except KeyError as e:
+        raise HTTPException(404, str(e.args[0]))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return {"ok": True}
+
+
+class Justification(BaseModel):
+    justification: str = Field(min_length=8, max_length=500)
+
+
+@app.get("/reconciliation/paper")
+def paper_reconciliation_report(request: Request, actor: dict = Depends(permission("read")), rt: Runtime = Depends(get_runtime)):
+    """Read-only: open incidents, raised flags, unresolved orders and accounting disagreements."""
+    return _manual_reconciliation(request, rt).report()
+
+
+@app.post("/incidents/{incident_id}/resolve")
+def resolve_paper_incident(incident_id: int, body: Justification, request: Request,
+                           actor: dict = Depends(permission("reconciliation_resolve")), rt: Runtime = Depends(get_runtime)):
+    service = _manual_reconciliation(request, rt)
+    return _manual(lambda: service.resolve_incident(incident_id, actor, body.justification, actor["cid"]))
+
+
+@app.post("/reconciliation/paper/clear-orders-flag")
+def clear_paper_orders_flag(body: Justification, request: Request, actor: dict = Depends(permission("reconciliation_resolve")),
+                            rt: Runtime = Depends(get_runtime)):
+    service = _manual_reconciliation(request, rt)
+    return _manual(lambda: service.clear_orders_flag(actor, body.justification, actor["cid"]))
 
 
 @app.post("/safety/kill-switch")

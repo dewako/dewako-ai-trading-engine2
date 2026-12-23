@@ -206,21 +206,6 @@ class SafetyController:
         self._set("live_trading", LiveSwitch.ENABLED.value, actor["username"])
         self.audit.record("LIVE_ENABLED", "OK", correlation_id, actor=actor, resource="live_trading")
 
-    def resolve_incident(self, incident_id: int, actor: dict, resolution: str, correlation_id: str = "") -> None:
-        """An incident is closed only by a human ADMIN with a written reason. Nothing is repaired automatically."""
-        if actor.get("role") != "ADMIN" or str(actor.get("username", "")).lower() in NON_HUMAN:
-            self.audit.record("INCIDENT_RESOLVED", "DENIED", correlation_id, actor=actor, resource=f"incident:{incident_id}")
-            raise NotAuthorized("only an ADMIN may resolve incidents")
-        if len(resolution.strip()) < 8:
-            raise ValueError("a written resolution (at least 8 characters) is required")
-        with self.db.tx() as c:
-            n = c.execute("UPDATE incidents SET status='RESOLVED', resolved_by=?, resolved_at=?, resolution=? WHERE id=? AND status='OPEN'",
-                          (actor["username"], now_iso(), resolution[:500], incident_id)).rowcount
-            if n != 1:
-                raise KeyError(f"no open incident {incident_id}")
-            self.audit.record("INCIDENT_RESOLVED", "OK", correlation_id, actor=actor, resource=f"incident:{incident_id}",
-                              metadata={"resolution": resolution[:200]}, conn=c)
-
     def disable_live(self, actor: dict, correlation_id: str = "") -> None:
         """Turning live OFF is always allowed to any caller. It is the safe direction."""
         self._set("live_trading", LiveSwitch.DISABLED.value, actor.get("username", "system"))

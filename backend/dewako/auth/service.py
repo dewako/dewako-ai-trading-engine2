@@ -27,7 +27,7 @@ PERMISSIONS: dict[str, set[str]] = {
     "ANALYST": {"read", "market_data", "strategies", "backtests", "reports"},
     "TRADER": {"read", "market_data", "strategies", "backtests", "reports", "paper_trading", "kill_switch_trigger", "trade_actions"},
     "ADMIN": {"read", "market_data", "strategies", "backtests", "reports", "paper_trading", "kill_switch_trigger", "trade_actions",
-              "exchange_credentials", "risk_settings", "live_trading", "kill_switch_release", "user_management"},
+              "exchange_credentials", "risk_settings", "live_trading", "kill_switch_release", "user_management", "reconciliation_resolve"},
 }
 MIN_PASSWORD = 12
 SESSION_TTL = timedelta(hours=8)

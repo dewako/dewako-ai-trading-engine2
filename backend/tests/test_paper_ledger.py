@@ -4,9 +4,15 @@ engine's own books; older rows (fee 0, P&L before fees) are still reconciled by 
 import importlib.util
 import json
 import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
 
 import pytest
 
+import dewako
 from dewako.core.types import Side
 from dewako.paper_trading.paper_exchange import PaperAdapter
 import tempfile
@@ -148,3 +154,120 @@ def test_baseline_is_written_once_and_never_overwritten(tmp_path):
     assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 2
     assert out.read_text() == before
     assert L.main(["--db", path, "--write-baseline", str(tmp_path / "b2.json")]) == 2          # no SHA, no baseline
+
+
+def _incident(db, severity, status="OPEN"):
+    with db.tx() as c:
+        c.execute("INSERT INTO incidents(kind,severity,scope,detail,status,created_at) VALUES (?,?,?,?,?,?)",
+                  ("ORDER_UNRESOLVED", severity, "PAPER:paper", "x", status, "2026-12-22T00:00:00+00:00"))
+
+
+def _flag(db, state):
+    with db.tx() as c:
+        c.execute("INSERT INTO reconciliation_state(scope,state,reason,updated_at) VALUES (?,?,?,?)",
+                  ("orders", state, "x", "2026-12-22T00:00:00+00:00"))
+
+
+@pytest.mark.parametrize("block,expected", [
+    (lambda db: _incident(db, "CRITICAL"), "CRITICAL ORDER_UNRESOLVED is open"),
+    (lambda db: _incident(db, "HIGH"), "HIGH ORDER_UNRESOLVED is open"),
+    (lambda db: _flag(db, "RECONCILIATION_REQUIRED"), "scope orders is RECONCILIATION_REQUIRED"),
+    (lambda db: _flag(db, "FAILED"), "scope orders is FAILED"),
+    (lambda db: _flag(db, "RECONCILING"), "scope orders is RECONCILING"),
+])
+def test_no_baseline_with_an_unresolved_reconciliation_issue(tmp_path, capsys, block, expected):
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    block(db)
+    out = tmp_path / "baseline.json"
+    assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 2
+    assert list(tmp_path.iterdir()) == [] and expected in capsys.readouterr().out      # no baseline and no partial file
+    assert L.main(["--db", path]) == 0                                  # the read-only report still works
+
+
+@pytest.mark.parametrize("allow", [lambda db: _incident(db, "HIGH", "RESOLVED"), lambda db: _incident(db, "CRITICAL", "RESOLVED"),
+                                   lambda db: _flag(db, "HEALTHY")])
+def test_a_baseline_is_still_written_without_an_open_issue(tmp_path, allow):
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    allow(db)
+    out = tmp_path / "baseline.json"
+    assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 0 and out.exists()
+
+
+def test_unreadable_reconciliation_state_blocks_the_baseline(tmp_path):
+    db, path, ad, eng = setup_engine()
+    with db.tx() as c:
+        c.execute("DROP TABLE reconciliation_state")
+    assert "could not be read" in L.baseline_blockers(L.connect(path))[0]
+
+
+def test_the_preflight_database_probe_reports_incident_severity_and_raised_flags():
+    """Runs the Python code embedded in the PowerShell preflight against a real schema; the verdict itself is in the ps1 self-test."""
+    db, path, ad, eng = setup_engine()
+    _incident(db, "CRITICAL")
+    _flag(db, "RECONCILIATION_REQUIRED")
+    src = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "windows" / "dewako_paper.ps1").read_text(encoding="utf-8-sig")
+    block = src[src.index('$probe = "import sqlite3'):]
+    code = "".join(re.findall(r'"([^"]*)"', block[:block.index("$out =")]))
+    r = subprocess.run([sys.executable, "-I", "-c", code, path], capture_output=True, text=True, check=True)
+    j = json.loads(r.stdout)
+    assert [(i["severity"], i["kind"]) for i in j["incidents"]] == [("CRITICAL", "ORDER_UNRESOLVED")]
+    assert j["scopes"] == [{"scope": "orders", "state": "RECONCILIATION_REQUIRED"}]
+
+
+@pytest.mark.parametrize("open_position", [False, True])
+@pytest.mark.parametrize("sql", [
+    "UPDATE paper_accounts SET cash=cash+5",
+    "UPDATE positions SET quantity=quantity+1",
+    "UPDATE orders SET filled=filled/2",
+    "UPDATE trades SET position_id=NULL",
+    "DELETE FROM paper_accounts",
+])
+def test_no_baseline_on_any_accounting_mismatch(tmp_path, capsys, sql, open_position):
+    """With a position open the ledger's own cash check is DEFERRED; the baseline must still be refused."""
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    if not open_position:
+        trade(eng, ad, "s1", Side.SELL, 101.0)
+    with db.tx() as c:
+        c.execute(sql)
+    out = tmp_path / "baseline.json"
+    assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 2
+    assert list(tmp_path.iterdir()) == []
+    assert "the qualification baseline was not written" in capsys.readouterr().out
+
+
+def test_a_consistent_book_with_an_open_position_still_gets_a_baseline(tmp_path):
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    out = tmp_path / "baseline.json"
+    assert L.main(["--db", path, "--write-baseline", str(out), "--sha", "abc123"]) == 0
+    assert list(tmp_path.iterdir()) == [out]
+
+
+@pytest.mark.parametrize("step", ["fsync", "link"])
+def test_a_failed_write_leaves_no_baseline_and_no_partial_file(tmp_path, monkeypatch, step):
+    def fail(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(L.os, step, fail)
+    with pytest.raises(OSError):
+        L.write_new(str(tmp_path / "baseline.json"), "{}")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_direct_command_works_in_a_fresh_interpreter(tmp_path):
+    """The script finds the engine's consistency check by itself, as it must when the PowerShell script runs it.
+    The repository layout (scripts/ next to backend/) is built here: the Docker test image keeps the backend elsewhere."""
+    db, path, ad, eng = setup_engine()
+    trade(eng, ad, "b1", Side.BUY, 100.0)
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    script = repo / "scripts" / "paper_ledger.py"
+    shutil.copy(pathlib.Path(L.__file__), script)
+    shutil.copytree(pathlib.Path(dewako.__file__).parent, repo / "backend" / "dewako", ignore=shutil.ignore_patterns("__pycache__"))
+    out = tmp_path / "baseline.json"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    r = subprocess.run([sys.executable, str(script), "--db", path, "--write-baseline", str(out), "--sha", "abc123"],
+                       capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert r.returncode == 0 and out.exists(), r.stdout + r.stderr

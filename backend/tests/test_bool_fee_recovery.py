@@ -18,7 +18,7 @@ from dewako.execution import positions as P
 from dewako.reconciliation.service import ReconciliationService
 from dewako.risk.state import RiskStateStore
 from dewako.safety.controller import LiveSwitch
-from hardening_helpers import ADMIN, FAKE_LIVE_ASK, decision, engine_for, make_live_ready, run, tmp_db
+from hardening_helpers import ADMIN, FAKE_LIVE_ASK, close_incident, decision, engine_for, make_live_ready, run, tmp_db
 
 MSG = "fee must be a number or null, not a boolean"
 
@@ -132,7 +132,7 @@ def test_recovery_after_restart_reconstructs_the_fill_once_and_reconciles(mode):
     assert trades(db) == want
     blocked = next_order(eng, "incident-open")
     assert blocked.outcome == "BLOCKED" and "incident" in blocked.detail               # a human must still close the incident
-    safety.resolve_incident(inc["id"], ADMIN, "venue answered with a boolean fee; fill confirmed on the venue and booked once")
+    close_incident(db, inc["id"])
     if safety.live_switch() is not LiveSwitch.ENABLED:
         safety.enable_live(ADMIN)
     ok = next_order(eng, "after")
@@ -195,7 +195,7 @@ def test_a_reconciliation_run_while_unreadable_keeps_trading_blocked_until_peopl
     assert run(rec.run("fake"))["state"] == "HEALTHY" and trades(db) == [(1.0, 100.0, 0.1, "REPORTED")]
     assert next_order(eng, "incident").outcome == "BLOCKED"
     for inc in rows(db, "SELECT id FROM incidents WHERE status='OPEN'"):
-        safety.resolve_incident(inc["id"], ADMIN, "venue answered with a boolean fee; fill confirmed and booked once")
+        close_incident(db, inc["id"])
     assert next_order(eng, "live-off").outcome == "BLOCKED"                       # live was switched off by the failed run
     safety.enable_live(ADMIN)
     ok = next_order(eng, "after")

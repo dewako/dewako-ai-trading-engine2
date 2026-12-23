@@ -58,6 +58,8 @@ themselves for PAPER. In the engine-level reproduction new entries still execute
 | Clearing the flag | `_settle_orders_scope` runs only inside `ReconciliationService.run`, which the application calls only for LIVE adapters. `ExecutionEngine._maybe_clear_reconciliation` does nothing. With only the paper exchange, nothing clears it |
 | Resolving the incident | `SafetyController.resolve_incident` exists, but no API route, dashboard or script calls it (same for `resolve_finding`) |
 
+Later the same day `SafetyController.resolve_incident` was replaced: see `docs/PAPER_MANUAL_RECONCILIATION.md`.
+
 **Should new paper entries be blocked?** A policy decision for the owner; nothing was changed.
 * For blocking: the incident is CRITICAL, LIVE would be blocked, and a paper run meant to prove behaviour should not carry on past an
   unexplained order.
