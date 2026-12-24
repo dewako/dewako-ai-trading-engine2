@@ -10,7 +10,8 @@ Live trading: LOCKED. Testnet: not enabled. Phase 6: not started. Nothing here i
   the earlier draft. **Owner decision, 21 Dec 2026: the Phase 4 re-qualification is accepted as PHASE 4 RE-QUALIFIED (research foundation
   only), with the documented limitations and no claim of independent assurance.** The F1-F7 evidence mapping and the exact CI commit references
   are in `PHASE4_REQUALIFICATION_DECISION.md`.
-- **Phase 5 (Paper trading):** Stage 3 research foundation passed. Operational paper qualification (below) has **not started**.
+- **Phase 5 (Paper trading):** Stage 3 research foundation passed. Operational paper qualification (below) was **approved on 23 Dec 2026**;
+  it is **in progress** from 23 Dec 2026 to 22 Jan 2027 (`PAPER_QUALIFICATION_BASELINE_2026-12-23.md`).
 
 ## What paper qualification requires (owner-approved, 1 Dec 2026)
 The 30 days start only after a successful read-only `-Action preflight` (owner-approved 9 Dec 2026; the baseline step runs it again and refuses on any FAIL) and when `-Action testbot -Step baseline` has written `paper-state\qualification-baseline-<UTC>.json` after `-Action setup`,
@@ -26,9 +27,12 @@ trips, restart recovery of position #49) and are accepted as **historical functi
 30-day count, cannot substitute for continuous monitoring during it, and no further test-bot trading is needed only to repeat them. The
 fourth criterion (Dewako ETH 1.0 unaffected, checked with `-Action verify`) is a property of the qualification window and is still checked
 inside it. The baseline is taken in place: historical balances, peak equity and risk state are preserved, not reset. This clarifies the
-wording only; it does not approve the baseline, which remains not approved.
+wording only and did not itself approve the baseline; the owner approved it on 23 Dec 2026.
 
 ## Evidence held (and what it is not)
+The table below is as written on 9 Dec 2026 and is not updated row by row. Since then the owner has run `-Action setup`, the test bot and
+the ledger report on the laptop; that later evidence is in `PAPER_QUALIFICATION_BASELINE_2026-12-23.md`.
+
 | Item | Evidence | Not shown |
 |---|---|---|
 | Old-code paper run 13 Nov - 9 Dec on the owner's laptop | owner-pasted logs: candles on time, outages recovered by themselves; 25 Nov external kill (9 min); 27-28 Nov freeze (18 h, 3 candles never evaluated, no alarm) | it ran code before #42-#47, so it does not count toward qualification |
@@ -133,7 +137,7 @@ does not authorise live trading, which stays LOCKED.
     numeric fields (a numeric credential of that size placed there would be stored).
 
 ## Phase 5 acceptance
-**NOT ACCEPTED.** Operational qualification has not started. Open before it can: the owner runs `-Action setup` on the laptop (after merging
-the accounting review, if approved), verifies status and the test bot, and records the baseline. Owner decisions: (1) the Phase 4 re-qualification
+**NOT ACCEPTED.** The baseline was approved on 23 Dec 2026; acceptance can only be assessed after the 30-day window (see
+`PAPER_QUALIFICATION_BASELINE_2026-12-23.md`). Owner decisions: (1) the Phase 4 re-qualification
 evidence was ACCEPTED on 21 Dec 2026 (research foundation only; see `PHASE4_REQUALIFICATION_DECISION.md`); (2) replay fee accounting
 (limitation 1) is **separately deferred and is not a baseline blocker** (22 Dec 2026); changing it needs its own approval. Linux: decided 9 Dec 2026 (deferred).
