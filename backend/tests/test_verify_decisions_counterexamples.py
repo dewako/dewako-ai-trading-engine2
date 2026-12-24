@@ -143,7 +143,7 @@ def test_x5_a_stop_sale_the_candle_never_reaches_is_not_a_match(tmp_path):
     rig.run(E - 5, q)
     assert rig.monitor_at(rig.candles[E].c - 80)
     rig.run(after[0], after[-1])
-    _, rc, out = not_clean(rig, q, "UNRESOLVED")
+    _, rc, out = not_clean(rig, after[0], "UNRESOLVED")              # filed on the candle in which the sale happened
     assert rc == 3 and "NOT reached" in out
 
 
@@ -224,7 +224,7 @@ def test_a_rejected_stop_that_fills_on_a_retry_stays_unresolved(tmp_path):
     rig.monitor_at(rig.candles[E].c - 80, after=H + dt.timedelta(minutes=1))
     assert [x for x, in rig.rows_of("SELECT state FROM orders WHERE side='SELL' ORDER BY id")] == ["REJECTED", "FILLED"]
     rig.run(low, len(r.rows) - 1)
-    _, rc, out = not_clean(rig, E, "UNRESOLVED")
+    _, rc, out = not_clean(rig, low, "UNRESOLVED")                   # filed on the candle in which the price moved
     assert rc == 3 and "stop exit order" in out
 
 

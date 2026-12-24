@@ -75,19 +75,41 @@ Each must be shown separately. A run of `verify_decisions.py` shows none of them
 | No unexplained stop of the engine | `runs.log`, `watchdog.log`, incidents | read by hand |
 | Test-bot criteria | PAPER_TEST_BOT.md | read by hand |
 
+## One window boundary
+- An event on a candle (decision, order, refusal, stop sale, missed stop) belongs to the window when that candle closes after the window's
+  start and not after its end. It belongs to the candle of its signal, or for a stop to the candle in which the price moved, not to the
+  time it was written. `--qualification` gives the same 180 candles in `verify_decisions.py` and `verify_risk.py`.
+- The ends are not symmetrical. The first candle (08:00 to 12:00 UTC on 23 December) is inside whole, so a stop touched in it before
+  the 11:46 start is included. The candle open at the end is outside whole, so 08:00 to 11:46 UTC on 22 January has no candle check.
+- The gap rule is about time, not candles: `verify_gaps.py` uses the two instants. Its options are `--window-start`/`--window-end`;
+  `verify_decisions.py --since/--until` are candle open times.
+- Record contradictions in `verify_decisions.py` are not limited to the window: any of them, at any date, still blocks.
+- The position OPENED and CLOSED lines of its event list are filed on the latest closed candle (the one the decision was made on).
+
+## Decision and execution are separate
+Each reported candle shows `decision` (the bot completed an evaluation) apart from `execution`. A refused entry is `decision=COMPLETED`,
+`execution=NOT DONE` and blocks. A reproduced refusal does not change that.
+
 ## Gap check (`verify_gaps.py`)
 - Counts as a decision: NO_SIGNAL (not a strategy error or rejected signal), EXECUTED, DUPLICATE, RISK_REJECTED. ERROR, BLOCKED and every
   other line do not count and are printed as operational evidence.
-- VERIFIED rests on the log being complete and genuine. Times are local, without a zone; give `--log-utc-offset` elsewhere.
+- VERIFIED rests on the log being complete and genuine. Times are local, without a zone; give `--log-utc-offset` elsewhere. A wrong
+  offset shifts every time and cannot be detected.
 - FAILED only when `runs.log` shows the engine stopped for more than 255 minutes. A crash without an exit line gives INDETERMINATE.
+- No decision at all, an unreadable `runs.log` line, or lines logged while `runs.log` says stopped give INDETERMINATE.
+- A gap that begins before the window is counted only from the window's start (proposal A6).
 
 ## Sizing and refusal check (`verify_risk.py`)
 - The stored approved quantity is overwritten with the order's own quantity before it is recorded, so comparing the two shows nothing. The
   pre-scaling quantity survives only as audit metadata, written by the same process.
+- Limits come only from the stored version in force at that moment. No stored version yet, a missing version number, an incomplete or
+  unreadable row, versions out of time order, or an audit record that disagrees: INDETERMINATE. A deleted newest version with its audit
+  record also removed cannot be detected.
 - Equity is not stored per decision. It is rebuilt as opening cash plus trade flows, and only when no other position was open; otherwise
   INDETERMINATE. A later fee correction, a cash reset or a wrong opening figure makes the rebuild wrong.
 - `limit=VERIFIED` says the quantity is inside a range (price from the close to 1% above it, the paper script's deviation setting, which is
-  not stored in the database). It does not say the quantity was right for the real quote.
+  not stored in the database). It does not say the quantity was right for the real quote. Above the range is CONTRADICTED; below it is
+  INDETERMINATE, because a wider setting would allow it.
 - `exact=MATCHES RECORDED PRICE` uses the reservation's price, which the bot wrote itself. Consistency, not proof.
 - Refusals: only the kill switch, loss streak, cooldown and open-position count can be rebuilt; the rest are INDETERMINATE. REPRODUCED
   clears nothing. Entries stopped later by the execution engine (BLOCKED) are not refusals and are not examined here.

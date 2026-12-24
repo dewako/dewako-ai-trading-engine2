@@ -255,3 +255,18 @@ def test_a_candle_that_was_never_evaluated_has_no_completed_decision(tmp_path):
     rig.run(E + 2, E + 3)
     _, out = cli(rig)
     assert "decision=NOT COMPLETED" in outcomes(out, rig, E + 1)
+
+
+# ------------------------------------------------------------------ a monitor sale counts as execution in its own candle
+def test_a_monitor_stop_sale_is_filled_in_the_candle_of_the_sale_and_not_the_next(tmp_path):
+    r = Rows()
+    low = r.add(r.close, l=r.close - 90)
+    after = r.flat(2)
+    rig = Rig(tmp_path, r)
+    rig.run(E - 5, E)
+    assert rig.monitor_at(rig.candles[E].c - 80)                       # sells after E closed, so inside the next candle
+    rig.run(low, len(r.rows) - 1)
+    _, out = cli(rig, "--verbose")
+    assert "execution=FILLED" in outcomes(out, rig, low), out
+    assert "execution=NOTHING DUE" in outcomes(out, rig, after[0]), out
+

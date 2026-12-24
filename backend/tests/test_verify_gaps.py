@@ -94,6 +94,11 @@ def test_no_decision_lines_verifies_nothing(tmp_path, capsys):
     assert rc == 2 and "nothing verified" in out
 
 
+def test_a_window_that_has_not_advanced_verifies_nothing_even_with_a_line_at_its_start(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(0)], end=1000, now=T0)
+    assert rc == 2 and "nothing verified" in out
+
+
 def test_log_times_running_backwards_are_not_trusted(tmp_path, capsys):
     rc, out = check(tmp_path, capsys, [line(0), line(240), line(100), line(400)], end=400)
     assert rc == 3 and result(out) == "INDETERMINATE" and "out of order" in out

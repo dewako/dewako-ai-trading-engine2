@@ -10,16 +10,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import verify_risk as K  # noqa: E402
 
+from dewako.backtesting.replay import VirtualClock
+from dewako.core import timesource
+from dewako.persistence.audit import AuditLog
 from dewako.risk.engine import RiskLimits  # noqa: E402
-from dewako.risk.limits_store import SIZING_HEADROOM  # noqa: E402
+from dewako.risk.limits_store import SIZING_HEADROOM, RiskLimitsStore  # noqa: E402
 from test_verify_decisions_counterexamples import entry  # noqa: E402
 from verify_rig import BOT, E, H4, Rig, Rows  # noqa: E402
 
 
 def test_the_scripts_own_constants_still_match_the_risk_engine():
-    d = RiskLimits()
-    assert (K.RISK_PCT, K.POSITION_PCT, K.HEADROOM) == (d.risk_per_trade_pct, d.max_position_pct, SIZING_HEADROOM)
-    assert (K.MAX_LOSSES, K.COOLDOWN_MIN, K.MAX_OPEN) == (d.max_consecutive_losses, d.cooldown_minutes, d.max_open_positions)
+    assert K.HEADROOM == SIZING_HEADROOM
+    assert set(K.NEEDED) <= set(RiskLimits().model_dump())
 
 
 def production_limits(**kw):
@@ -313,7 +315,11 @@ def test_a_quantity_below_the_range_cannot_be_called_wrong(tmp_path, capsys):
 
 def test_a_recorded_price_beyond_the_scripts_deviation_setting_is_indeterminate(tmp_path, capsys):
     rig = bought(tmp_path)
-    rig.sql(f"UPDATE risk_reservations SET notional=quantity*{rig.candles[E].c * 1.02}")
+    ref, price = rig.candles[E].c, rig.candles[E].c * 1.02      # the quantity a bot with a wider setting would have sent at 2% above
+    (quantity, held, notional), = rig.rows_of("SELECT o.quantity, v.quantity, v.notional FROM orders o JOIN risk_reservations v ON v.order_id=o.id")
+    stop = K.stop_from(rig.candles, E)
+    scaled = min(K.lots(quantity * (notional / held - stop) / (price - stop)))
+    rig.sql(f"UPDATE orders SET quantity={scaled}", f"UPDATE risk_reservations SET quantity={scaled}, notional={scaled * price}")
     rc, out = check(rig, capsys)
     assert "exact=INDETERMINATE" in order_line(out), out
 
@@ -329,3 +335,11 @@ def test_a_reproduced_refusal_is_a_completed_decision_that_did_not_execute(tmp_p
     rc, out = check(rig, capsys)
     text = next(x for x in out.splitlines() if x.startswith("  refusal "))
     assert "decision=COMPLETED" in text and "execution=NOT PASSED" in text, text
+
+
+def test_limits_written_by_the_application_itself_are_accepted(tmp_path, capsys):
+    rig = bought(tmp_path, stored=False)
+    with timesource.virtual_time(VirtualClock(rig.candles[0].t)):
+        RiskLimitsStore(rig.db, AuditLog(rig.db)).set(RiskLimits(), actor={"username": "test"})
+    rc, out = check(rig, capsys)
+    assert "limit=VERIFIED" in order_line(out), out

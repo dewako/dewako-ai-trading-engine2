@@ -344,7 +344,7 @@ def test_stop_exit_the_refetched_candle_does_not_reach_is_said(tmp_path):
     rig.run(after, after)
     by, counts, events = judged(rig)
     assert "NOT reached" in [e for e in events if e["source"] == "exit monitor"][0]["detail"]
-    assert by[quiet] == "UNRESOLVED" and counts["UNRESOLVED"] == 1     # the decision matched; the sale is not supported
+    assert by[after] == "UNRESOLVED" and counts["UNRESOLVED"] == 1     # the decision matched; the sale is not supported
 
 
 def test_risk_rejection_is_reported_apart_and_keeps_the_match(tmp_path):

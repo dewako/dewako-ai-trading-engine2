@@ -34,3 +34,7 @@ Proposed procedure, per measure:
 | A3 | In a later run, record the pre-scaling quantity, equity, quote (bid, ask, time, provider) per order, and the exit monitor's observations per candle | the only route to independent sizing and stop evidence | engine change; not during this window |
 | A4 | Adopt a heartbeat line per candle and worker liveness record | makes the gap rule decidable | engine change; not during this window |
 | A5 | Keep risk refusals classified apart from execution failures, with no waiver | a reproduced refusal shows the rule fired, not that the run met its criteria | a correct refusal still blocks `verify_decisions.py` |
+| A6 | Say whether a gap that starts before the window counts from its own start | the approved text does not say; `verify_gaps.py` counts from the window start | counting the earlier part is stricter and uses pre-window logs |
+| A7 | Define window membership as "the candle closes after the start and not after the end" for every candle event | one rule for all tools | includes 3 h 46 min before the start and leaves the last 3 h 46 min to the gap check only |
+
+Related: [INSTRUMENTATION_PROPOSALS.md](INSTRUMENTATION_PROPOSALS.md) (A3, A4) and [LATENCY_SENSITIVITY_STUDY.md](LATENCY_SENSITIVITY_STUDY.md).
