@@ -76,9 +76,13 @@ shows only MATCH (or the known MISSED) for its candles; its loss streak is untou
 
 ## Open verification limits (not criteria and not waivers; no rule is changed)
 The owner's approval above predates this list, so it does not record acceptance of these points.
-- **POSITION is unresolved.** While the bot holds a position, `verify` reports the candle as POSITION. The quoted rule does not list
-  POSITION, and no owner decision says how to treat it. It is not decided here.
-- **Exits are not compared.** `verify` compares entry decisions only, not exits, stops or position management.
+- **Correction, 24 Dec 2026: `verify` does not handle a held position.** An earlier version of this list said that `verify` reports such a
+  candle as POSITION. The running bot does not write the log line that status depends on. While it holds with no exit signal it logs
+  `NO_SIGNAL (no setup)`, which `verify` compares with the entry rule. A strategy exit logs the order outcome, which `verify` reads as an
+  entry. A correct trade can therefore show MISMATCH, and a missed exit can show MATCH. Reproduced with synthetic candles. Owner output
+  of 24 Dec 2026 15:43 Dubai showed no Dewako ETH 1.0 trade, so no result up to then is affected.
+- **Exits are not compared.** `verify` does not apply the exit rule, stops or position management. Until this is fixed, its rows for candles
+  while a position is held, and for the exit candle, are not evidence either way. This changes no pass or fail criterion.
 - **A trailing outage can be missed.** `verify` checks from the first to the last logged candle. Candles missing after the last logged one
   are not reported as MISSED.
 - **End-of-window coverage must be checked by hand.** The rule covers every candle, so the final `verify` rows must reach the candle that
