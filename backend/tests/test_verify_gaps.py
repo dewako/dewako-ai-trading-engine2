@@ -99,6 +99,19 @@ def test_a_window_that_has_not_advanced_verifies_nothing_even_with_a_line_at_its
     assert rc == 2 and "nothing verified" in out
 
 
+def test_any_line_from_a_recorded_stop_ends_what_runs_log_can_establish(tmp_path, capsys):
+    """An ERROR line proves the engine was running as well as a decision does: no FAILED from a record it contradicts."""
+    rc, out = check(tmp_path, capsys, [line(0), line(60, "ERROR", "TimeoutError"), line(500)], end=500,
+                    runs=[(30, "exit pid 1 code 1")])
+    assert rc == 3 and result(out) == "INDETERMINATE" and "contradict" in out
+
+
+def test_a_stop_longer_than_255_minutes_before_the_first_line_in_it_still_fails(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(0), line(400, "ERROR", "TimeoutError"), line(500)], end=500,
+                    runs=[(30, "exit pid 1 code 1")])
+    assert rc == 1 and result(out) == "FAILED" and "370 min" in out
+
+
 def test_log_times_running_backwards_are_not_trusted(tmp_path, capsys):
     rc, out = check(tmp_path, capsys, [line(0), line(240), line(100), line(400)], end=400)
     assert rc == 3 and result(out) == "INDETERMINATE" and "out of order" in out
