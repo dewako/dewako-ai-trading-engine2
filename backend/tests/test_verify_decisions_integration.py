@@ -155,7 +155,7 @@ def test_a_rejected_exit_order_keeps_the_position_held(tmp_path):
     assert rig.rows_of("SELECT state FROM orders ORDER BY id")[-1] == ("REJECTED",)
     assert rig.rows_of("SELECT status FROM positions")[0][0] != "CLOSED"
     by, counts = rig.verify()
-    assert by[out][0] == "MATCH" and "REJECTED" in by[out][1]
+    assert by[out][0] == "UNRESOLVED" and "REJECTED" in by[out][1]
 
 
 @pytest.mark.parametrize("damage", [
@@ -228,7 +228,7 @@ def test_until_reports_candles_missing_at_the_end(tmp_path, capsys):
     rig, ups, quiet, out, after = round_trip(tmp_path)
     rig.run(E - 5, E)
     until = (rig.candles[E + 3].t).strftime("%Y-%m-%dT%H:%M")
-    assert cli(tmp_path, rig, "--db", rig.db_path, "--until", until) == 0
+    assert cli(tmp_path, rig, "--db", rig.db_path, "--until", until) == 3
     text = capsys.readouterr().out
     assert "MISSED 3" in text and f"to {rig.candles[E + 3].t:%Y-%m-%d %H:%M} UTC" in text
 
@@ -253,7 +253,7 @@ def test_since_reports_candles_missing_at_the_start(tmp_path, capsys):
     rig, ups, quiet, out, after = round_trip(tmp_path)
     rig.run(E - 5, E)
     since = rig.candles[E - 8].t.strftime("%Y-%m-%dT%H:%M")
-    assert cli(tmp_path, rig, "--db", rig.db_path, "--since", since) == 0
+    assert cli(tmp_path, rig, "--db", rig.db_path, "--since", since) == 3
     assert "MISSED 3" in capsys.readouterr().out
 
 
@@ -343,7 +343,7 @@ def test_stop_exit_the_refetched_candle_does_not_reach_is_said(tmp_path):
     rig.run(after, after)
     by, counts, events = judged(rig)
     assert "NOT reached" in [e for e in events if e["source"] == "exit monitor"][0]["detail"]
-    assert set(counts) == {"MATCH"}                                     # reported, not turned into a new pass or fail rule
+    assert by[quiet] == "UNRESOLVED" and counts["UNRESOLVED"] == 1     # the decision matched; the sale is not supported
 
 
 def test_risk_rejection_is_reported_apart_and_keeps_the_match(tmp_path):
@@ -369,7 +369,7 @@ def test_each_rejected_exit_order_is_listed(tmp_path):
     rig.run(out, out)
     rig.tick_again(H)
     by, counts, events = judged(rig)
-    assert by[out] == "MATCH"
+    assert by[out] == "UNRESOLVED"
     assert [e for e in of(events, out, "EXECUTION") if e["source"] == "order" and "REJECTED" in e["detail"]]
 
 
@@ -405,7 +405,9 @@ def test_re_entry_after_a_stop_is_strategy_divergence(tmp_path):
 
 
 def test_a_stop_on_the_entry_candle_does_not_buy_twice(tmp_path):
-    rig = Rig(tmp_path, Rows())
+    r = Rows()
+    r.add(r.close, l=r.close - 90)                                     # the candle that really reaches the stop
+    rig = Rig(tmp_path, r)
     rig.run(E - 5, E)
     assert rig.monitor_at(rig.candles[E].c - 80)
     rig.tick_again(H + dt.timedelta(minutes=45))
@@ -492,16 +494,16 @@ def test_a_complete_window_says_so(tmp_path, capsys):
     assert "MATCH 180" in text
 
 
-def test_one_hole_makes_coverage_incomplete_without_changing_the_exit_code(tmp_path, capsys):
+def test_one_hole_makes_coverage_incomplete_and_not_clean(tmp_path, capsys):
     bars = V.expected_candles(*V.qualification_interval())
-    assert window_cli(tmp_path, [flat_line(b) for b in bars if b != bars[90]], "--qualification") == 0
+    assert window_cli(tmp_path, [flat_line(b) for b in bars if b != bars[90]], "--qualification") == 3
     text = capsys.readouterr().out
     assert "coverage INCOMPLETE" in text and "MISSED 1" in text and "every evaluated candle matches" not in text
 
 
 def test_an_interim_run_counts_what_has_not_closed(tmp_path, capsys):
     bars = V.expected_candles(*V.qualification_interval())
-    assert window_cli(tmp_path, [flat_line(b) for b in bars[:6]], "--qualification", now=bars[5] + H4 + H) == 0
+    assert window_cli(tmp_path, [flat_line(b) for b in bars[:6]], "--qualification", now=bars[5] + H4 + H) == 3
     text = capsys.readouterr().out
     assert "not yet closed 174" in text and "coverage INCOMPLETE" in text
 

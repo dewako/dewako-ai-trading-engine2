@@ -61,8 +61,10 @@ def test_a_breakout_the_bot_traded_matches_and_one_it_missed_is_a_mismatch():
     rows = rows_flat_then_breakout(breakout_at=1255)
     cs = V.to_candles(rows)
     assert V.strategy_says(cs[:1256], "ETH/USDT") is True and V.independent(cs[:1256])[0] is True
-    traded = {cs[i].t: [("x", "EXECUTED" if i == 1255 else "NO_SIGNAL", "" if i == 1255 else "no setup")] for i in range(1250, 1258)}
-    record = V.Books(signals={V.decision_ids(cs[1255], "ETH/USDT")[0]: "Dewako ETH"})      # the bot records every signal
+    traded = {cs[i].t: [("2025-01-01 00:00:00", "EXECUTED" if i == 1255 else "NO_SIGNAL", "" if i == 1255 else "no setup")] for i in range(1250, 1258)}
+    sid = V.decision_ids(cs[1255], "ETH/USDT")[0]                      # the bot records every signal, its stop and its order
+    order = dict(id=1, side="BUY", state="FILLED", quantity=1.0, filled=1.0, at=cs[1255].t + V.H4)
+    record = V.Books(signals={sid: "Dewako ETH"}, orders={sid: [order]}, stops={sid: V.strategy_stop(cs[46:1256], "ETH/USDT")})
     assert V.verify(traded, cs, "ETH/USDT", books=record)[1] == {"MATCH": 8}
     ignored = {cs[i].t: [("x", "NO_SIGNAL", "no setup")] for i in range(1250, 1258)}
     out, counts = V.verify(ignored, cs, "ETH/USDT", books=V.Books())
