@@ -124,3 +124,12 @@ def test_a_stop_sale_and_a_missed_stop_in_one_candle_fall_in_the_same_window():
     assert sold
     found = V._stop_items([candle(BAR, low=99.0)], books, BAR, BAR, NOW + H4)
     assert [i["bar"] for i in found] == [BAR] and "does not show the level reached" in texts(found), texts(found)
+
+
+def test_the_monitor_event_list_uses_the_same_price_and_the_same_candle():
+    books, sold, _ = held(last=95.04)
+    assert sold
+    events = V._transitions_and_monitor_exits([candle(BAR, low=95.04)], books, BAR, BAR)
+    mine = [e for e in events if e["source"] == "exit monitor"]
+    assert [e["bar"] for e in mine] == [BAR] and " reached by the refetched candle" in mine[0]["detail"] \
+        and "NOT reached" not in mine[0]["detail"], mine
