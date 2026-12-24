@@ -19,13 +19,13 @@ TABLES = ("trades", "order_events", "position_events", "risk_reservations", "pos
 SELL = "(SELECT id FROM orders WHERE side='SELL')"
 
 
-def cli(rig):
+def cli(rig, *extra):
     rig.db.close_all_idle()
     (rig.dir / "c.json").write_text(json.dumps(rig.rows))
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         rc = V.main(["--logs", str(rig.dir), "--bot", BOT, "--db", rig.db_path, "--candles-json", str(rig.dir / "c.json"),
-                     "--log-utc-offset", "0"])
+                     "--log-utc-offset", "0", *extra])
     return rc, out.getvalue()
 
 
