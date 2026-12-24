@@ -23,6 +23,7 @@ services:
     volumes:                                         # the UI tests read the sources next to the backend (ROOT = / inside the container)
       - ./frontend:/frontend:ro
       - ./scripts:/scripts:ro
+      - ./docs:/docs:ro                              # one test checks the script against the qualification record
       - ./ci-out:/ci-out
     networks: [internal]
 networks:

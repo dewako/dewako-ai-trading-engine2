@@ -629,7 +629,7 @@ if ($Action -eq "preflight") {
     exit $pf.exit
 }
 if ($Action -eq "verify") {
-    & $Py (Join-Path $Repo "scripts\verify_decisions.py") --logs $Logs --bot $BotId
+    & $Py (Join-Path $Repo "scripts\verify_decisions.py") --logs $Logs --bot $BotId --db (Join-Path $State "dewako_trading.db")
     exit $LASTEXITCODE
 }
 if ($Action -eq "run") {

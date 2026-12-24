@@ -159,6 +159,19 @@ jobs:
         shell: bash
         env: {PYTHONPATH: ".."}
         run: python -m pytest -q -p no:cacheprovider --timeout=300 --timeout-method=thread test_paper_ledger.py
+      - name: paper decision verifier against the real bot, on Windows with the paper laptop's time zone (synthetic data)
+        shell: pwsh
+        working-directory: backend/tests
+        env: {PYTHONPATH: ".."}
+        run: |
+          tzutil /s "Arabian Standard Time"
+          if ($LASTEXITCODE -ne 0) { throw "could not set the time zone" }
+          python -c "import time, sys; sys.exit(0 if time.timezone == -14400 else 'local time is not UTC+4')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest -q -p no:cacheprovider --timeout=300 --timeout-method=thread test_verify_decisions.py test_verify_decisions_integration.py test_verify_decisions_counterexamples.py test_verify_decisions_policy.py --junitxml=../../win-verify.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../../scripts/assert_no_skips.py ../../win-verify.xml --min-tests 112 --require test_laptop_style_local_log_times_without_an_offset_argument
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: process cleanup helper + crash matrix + crash/recovery, x3
         working-directory: backend/tests
         shell: bash
@@ -173,7 +186,7 @@ jobs:
         shell: pwsh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: {name: "win-crash-junit-${{ matrix.python }}", path: "win-crash-*.xml", if-no-files-found: error}
+        with: {name: "win-crash-junit-${{ matrix.python }}", path: "win-*.xml", if-no-files-found: error}
   e2e-real-app:
     # Browser end-to-end tests against the ACTUAL FastAPI app under Uvicorn (not the stand-in). The only job that verifies the dashboard end to end.
     runs-on: ubuntu-24.04
