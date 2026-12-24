@@ -114,3 +114,11 @@ def test_it_reads_the_lines_the_running_bot_writes(tmp_path, capsys):
     now = dt.datetime.now(dt.timezone.utc)
     rc = G.main(["--logs", str(tmp_path), "--bot", BOT, "--since", (now - 5 * M).isoformat(), "--until", now.isoformat()], now=now + M)
     assert rc == 0, capsys.readouterr().out
+
+
+def test_the_qualification_option_uses_the_approved_window(tmp_path, capsys):
+    start = dt.datetime(2026, 12, 23, 12, tzinfo=dt.timezone.utc)
+    (tmp_path / "engine-1.log").write_text(f"{start:%Y-%m-%d %H:%M:%S},000 INFO dewako.bots: bot {BOT} bar x: NO_SIGNAL (no setup)\n")
+    rc = G.main(["--logs", str(tmp_path), "--qualification", "--log-utc-offset", "0"], now=start + 10 * M)
+    out = capsys.readouterr().out
+    assert rc == 3 and result(out) == "PENDING" and "2026-12-23T11:46:08+00:00 to 2027-01-22T11:46:08+00:00" in out

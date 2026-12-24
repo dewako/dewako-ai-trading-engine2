@@ -13,6 +13,12 @@ from test_verify_decisions_counterexamples import entry  # noqa: E402
 from verify_rig import BOT, E, Rig, Rows  # noqa: E402
 
 
+def test_the_scripts_own_constants_still_match_the_risk_engine():
+    d = RiskLimits()
+    assert (K.RISK_PCT, K.POSITION_PCT, K.HEADROOM) == (d.risk_per_trade_pct, d.max_position_pct, SIZING_HEADROOM)
+    assert (K.MAX_LOSSES, K.COOLDOWN_MIN, K.MAX_OPEN) == (d.max_consecutive_losses, d.cooldown_minutes, d.max_open_positions)
+
+
 def production_limits(**kw):
     lim = RiskLimits(**kw)
     return lim.model_copy(update={"max_position_pct": lim.max_position_pct * SIZING_HEADROOM,
@@ -20,7 +26,9 @@ def production_limits(**kw):
 
 
 def bought(tmp_path, limits=None):
-    rig = Rig(tmp_path, Rows(), limits=limits or production_limits())
+    r = Rows()
+    r.flat(2)
+    rig = Rig(tmp_path, r, limits=limits or production_limits())
     rig.run(E - 5, E + 2)
     return rig
 
@@ -96,6 +104,12 @@ def refused(tmp_path):
     return rig, again
 
 
+def rewrite_reason(rig, new):
+    """The audit log is append-only; this removes that guard in the test database to stand for a record that says something else."""
+    rig.sql("DROP TRIGGER audit_log_no_update",
+            f"UPDATE audit_log SET metadata=replace(metadata,'cooldown after loss','{new}') WHERE action='RISK_REJECTED'")
+
+
 def test_a_refusal_the_records_support_is_reproduced_and_clears_nothing(tmp_path, capsys):
     rig, _ = refused(tmp_path)
     rc, out = check(rig, capsys)
@@ -105,16 +119,14 @@ def test_a_refusal_the_records_support_is_reproduced_and_clears_nothing(tmp_path
 
 def test_a_reason_the_records_contradict_is_contradicted(tmp_path, capsys):
     rig, _ = refused(tmp_path)
-    rig.sql("UPDATE audit_log SET metadata=replace(metadata,'cooldown after loss','maximum open positions reached') "
-            "WHERE action='RISK_REJECTED'")
+    rewrite_reason(rig, "maximum open positions reached")
     rc, out = check(rig, capsys)
     assert rc == 1 and "refusal CONTRADICTED" in out, out
 
 
 def test_a_drawdown_refusal_cannot_be_reproduced(tmp_path, capsys):
     rig, _ = refused(tmp_path)
-    rig.sql("UPDATE audit_log SET metadata=replace(metadata,'cooldown after loss','maximum drawdown reached') "
-            "WHERE action='RISK_REJECTED'")
+    rewrite_reason(rig, "maximum drawdown reached")
     rc, out = check(rig, capsys)
     assert rc == 3 and "refusal INDETERMINATE" in out and "peak equity history is not stored" in out, out
 
@@ -124,3 +136,36 @@ def test_nothing_to_check_is_not_a_pass(tmp_path, capsys):
     rig.run(E - 5, E - 2)
     rc, out = check(rig, capsys)
     assert rc == 2 and "nothing verified" in out
+
+
+def set_limits(rig, **kw):
+    rig.sql("INSERT INTO risk_limits(limits, changed_by, reason, created_at) VALUES "
+            f"('{json.dumps(RiskLimits(**kw).model_dump())}','test','','{rig.candles[0].t.isoformat()}')")
+
+
+def test_a_cooldown_refusal_after_the_cooldown_has_passed_is_contradicted(tmp_path, capsys):
+    rig, _ = refused(tmp_path)
+    set_limits(rig, cooldown_minutes=0)
+    rc, out = check(rig, capsys)
+    assert rc == 1 and "refusal CONTRADICTED" in out and "no loss within 0 min" in out, out
+
+
+def test_the_loss_streak_is_counted_from_the_closed_positions(tmp_path, capsys):
+    rig, _ = refused(tmp_path)
+    rewrite_reason(rig, "maximum consecutive losses reached")
+    rc, out = check(rig, capsys)
+    assert rc == 1 and "1 losses in a row, limit 4" in out, out
+    set_limits(rig, max_consecutive_losses=1)
+    rc, out = check(rig, capsys)
+    assert rc == 3 and "refusal REPRODUCED" in out, out
+
+
+def test_a_stop_of_all_trading_is_reproduced_only_from_the_audit_log(tmp_path, capsys):
+    rig, _ = refused(tmp_path)
+    rewrite_reason(rig, "emergency stop active")
+    rc, out = check(rig, capsys)
+    assert rc == 3 and "refusal INDETERMINATE" in out, out
+    rig.sql("INSERT INTO audit_log(created_at, action, result, correlation_id) VALUES "
+            f"('{rig.candles[0].t.isoformat()}','KILL_SWITCH_ENABLED','OK','t')")
+    rc, out = check(rig, capsys)
+    assert rc == 3 and "refusal REPRODUCED" in out, out

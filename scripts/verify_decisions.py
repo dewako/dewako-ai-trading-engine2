@@ -68,12 +68,14 @@ REACHED_EXCHANGE = ("EXECUTED", "DUPLICATE", "UNRESOLVED", "FAILED")
 # owner's approval of a policy; it is deliberately not a command-line option, and no threshold is applied to earlier evidence.
 TIMING_POLICY = None
 NOT_CHECKED = (
-    "gaps: the pass rule of no gap over 255 minutes without a bot decision. No script checks it over the window; the watchdog",
-    "  restarts an engine that is stale while it runs and writes ALERT in its log",
+    "gaps: the pass rule of no gap over 255 minutes without a bot decision; see scripts/verify_gaps.py",
     "accounting reconciliation across the whole ledger: `-Action testbot` (report) compares cash with the trades; `-Action reconcile`",
-    "risk sizing correctness: only that no order exceeds what the Risk Engine approved; the approved size is not recomputed",
+    "risk sizing correctness: the stored approved quantity is the order quantity itself; see scripts/verify_risk.py",
     "unexplained stops of the engine, incidents, and the test-bot criteria",
 )
+# The paper exchange's bid is its last traded price x (1 - slippage); the exit monitor compares that bid with the stop and take-profit
+# (paper_trading/paper_exchange.py, execution/exit_monitor.py). A test keeps this equal to the exchange's own value.
+PAPER_SELL_SLIPPAGE = 0.0005
 EXIT_MONITOR = "ExitMonitor"                # stop / take-profit / time exits: not strategy decisions, so not compared here
 # The approved paper qualification (docs/PAPER_QUALIFICATION_BASELINE_2026-12-23.md). Its candles are those closing inside it.
 QUALIFICATION_WINDOW = ("2026-12-23T11:46:08+00:00", "2027-01-22T11:46:08+00:00")
@@ -588,11 +590,14 @@ def _decision_items(bar, entries, cs, symbol: str, books: Books, offset) -> list
     return out
 
 
-def _stop_items(candles, books: Books, since, until, now) -> list[dict]:
+def _stop_items(candles, books: Books, since, until, now, horizon=None) -> list[dict]:
     """Stops the candle evidence does not support: a level reached with no stop exit, or a stop or take-profit sale the candle does not
     reach. A candle's high and low do not show their order, so a candle the position was held for only partly cannot clear it."""
     step = int(H4.total_seconds())
     out, by_t = [], {c.t: c for c in candles}
+
+    def bid(price):
+        return price * (1 - PAPER_SELL_SLIPPAGE)
 
     def inside(bar):
         return (since is None or bar >= since) and (until is None or bar <= until)
@@ -620,21 +625,36 @@ def _stop_items(candles, books: Books, since, until, now) -> list[dict]:
             if reason not in ("STOP", "TAKE_PROFIT"):
                 out.append(_item(bar, "EXECUTION", f"exit order {o['id']} ({reason}) cannot be checked against price",
                                  state="UNPROVEN", unresolves=True))
-            elif candle is None or level is None or (candle.l > level if reason == "STOP" else candle.h < level):
-                out.append(_item(bar, "EXECUTION", f"{reason.lower()} exit order {o['id']}: the refetched candle does not show the level reached",
+            elif candle is None or level is None or (bid(candle.l) > level if reason == "STOP" else bid(candle.h) < level):
+                out.append(_item(bar, "EXECUTION", f"{reason.lower()} exit order {o['id']}: the refetched candle does not show the level reached (the bot's price "
+                                 "source is not recorded)",
                                  state="UNPROVEN", unresolves=True))
     for pid, opened, closed in books.positions:
         stop = books.levels.get(pid, (None, None))[0]
-        for c in candles:
-            end = c.t + H4
-            if stop is None or end > now or end <= opened or (closed is not None and c.t >= closed) or not inside(c.t) or c.l > stop:
+        if stop is None:
+            continue
+        t = int(opened.timestamp()) // step * step
+        while True:                                                  # every closed candle of the holding, present or not
+            bar = dt.datetime.fromtimestamp(t, dt.timezone.utc)
+            end, t = bar + H4, t + step
+            if end > now or (closed is not None and bar >= closed):
+                break
+            if not inside(bar) or (closed is not None and any(bar <= x < end for x in stop_sales.get(pid, []))):
                 continue
-            if closed is not None and any(c.t <= t < end for t in stop_sales.get(pid, [])):
+            c = by_t.get(bar)
+            if c is None:
+                if horizon is not None and bar > horizon:            # past the last candle this report covers
+                    break
+                out.append(_item(bar, "EXECUTION", f"stop {stop:.8g} of position {pid} cannot be checked: no candle for this time",
+                                 state="UNPROVEN", unresolves=True))
                 continue
-            held = ("the position was held for the whole candle" if opened <= c.t and (closed is None or closed >= end) else
+            if bid(c.l) > stop:
+                continue
+            held = ("the position was held for the whole candle" if opened <= bar and (closed is None or closed >= end) else
                     "it was held for only part of the candle, so whether the level was reached while held cannot be established")
-            out.append(_item(c.t, "EXECUTION", f"stop level {stop:.8g} reached by the candle (low {c.l:.8g}) and no stop exit is recorded "
-                                               f"for position {pid}; {held}", state="UNPROVEN", unresolves=True))
+            out.append(_item(bar, "EXECUTION", f"stop level {stop:.8g} reached by the candle (low {c.l:.8g}, bid {bid(c.l):.8g}) and no "
+                                               f"stop exit is recorded for position {pid}; {held}; a candle's range does not show that "
+                                               "the monitor observed the crossing", state="UNPROVEN", unresolves=True))
     return out
 
 
@@ -686,7 +706,7 @@ def verify(logged, candles, symbol: str, since: dt.datetime | None = None, now: 
             found_items += _decision_items(bar, entries, cs, symbol, books, log_utc_offset)
         if events is not None:
             events.extend(found)
-    found_items += _stop_items(candles, books, since, until, now)
+    found_items += _stop_items(candles, books, since, until, now, horizon=every[-1] if every else None)
     for n, row in enumerate(rows):
         open_here = [i["text"] for i in found_items if i["bar"] == row[0] and i["unresolves"]]
         if open_here and row[1] in ("MATCH", "NEAR"):               # other statuses are already not a clean match
@@ -873,8 +893,12 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
     listing(f"EXECUTION: {f'{len(execution)} open item(s)' if execution else 'no open item'}",
             [f"{i['bar']:%m-%d %H:%M} {i['text']}" for i in execution])
     violations = [p for p in books.problems if "Risk Engine" in p]
-    listing(f"RISK: {len(refused)} refusal(s) of a required entry, {len(violations)} order(s) without or above approval",
+    listing(f"RISK: {len(refused)} refusal(s) of a required entry, {len(violations)} order(s) without or above the recorded approval (not independent: the "
+            "approved quantity is overwritten with the order's own quantity)",
             [f"{i['bar']:%m-%d %H:%M} {i['text']}" for i in refused] + violations)
+    held_bars = sum(1 for r in out if any(p[1] <= r[0] + 2 * H4 and (p[2] is None or p[2] > r[0] + H4) for p in books.positions))
+    listing(f"STOP EVIDENCE: {held_bars} candle(s) with a position, not verified: the price source is not recorded and only Binance "
+            "candles are fetched; no open item does not show that the stop could not trigger", [])
     listing(f"EVIDENCE: {f'{unsure} contradiction or unjudged item(s)' if unsure else 'no contradiction found'}", [])
     listing(f"RE-ENTRY: {len(reentries)} second entr(y/ies) on one candle, attempts and trades",
             [f"{i['bar']:%m-%d %H:%M} {i['text']}" for i in reentries])

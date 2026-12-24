@@ -44,31 +44,57 @@ decision does not say the trade happened. `MATCH` and `NEAR` are about the decis
   `--qualification`.
 
 ## Stops
-- A stop level reached by a candle's low, with no filled stop exit recorded, is UNRESOLVED. So is a stop sale when the refetched candle
-  does not show the level reached. The engine triggers on the bid and a candle shows traded prices, so either can be innocent.
-- A candle does not say when its low happened. Where the position was held for only part of the candle (opened in it, or closed by a
-  strategy exit), the report says it cannot be established. This includes the candle after an exit sold below the stop level, seconds
-  into that candle. It is a known false alarm that needs a manual look.
+- The paper exchange quotes the bid as price x (1 - 0.0005) and the exit monitor triggers when that bid is at or below the stop. The
+  verifier applies the same factor to the candle's low (and to the high for a take-profit). If the slippage setting changes, this is wrong.
+- A stop level reached that way, with no filled stop exit recorded, is UNRESOLVED. So is a stop sale when the refetched candle does not
+  show the level reached.
+- A candle's range does not show that the monitor observed the crossing. The bot polls a price every few seconds and does not store what
+  it saw. The provider of that price (Binance, or a fallback) is not recorded either, and the candle is Binance's.
+- A candle does not say when its low happened. Where the position was held for only part of the candle, the report says it cannot be
+  established. This includes the candle after an exit sold below the stop level. It is a known false alarm that needs a manual look.
+- A candle that is missing while a position was held is reported as unchecked. Without `--since`/`--until`, candles after the last one the
+  report covers are not checked.
+- A clear candle is not proof either: the fallback provider's price could have differed. `STOP EVIDENCE` counts the candles with a
+  position that are not verified.
 - A monitor that was late but sold inside the same candle is not detected.
+- No automatic way to resolve a stop false alarm exists. Finer candles (for example 1-minute) show traded prices, not the bid the bot
+  saw, so they cannot settle it.
 
 ## Timing
 Delays of the first decision and of each strategy fill after the close are printed. None is judged: no approved limit exists for one
 decision, and none is applied to earlier evidence.
 
 ## Qualification checks outside this script
-Each must be shown separately. A run of this script shows none of them.
+Each must be shown separately. A run of `verify_decisions.py` shows none of them.
 
 | Check | Where it can be seen | Gap |
 |---|---|---|
-| No gap over 255 minutes without a bot decision | the watchdog acts at run time and writes ALERT in `watchdog.log` | no script checks the rule over the whole window |
+| No gap over 255 minutes without a bot decision | `scripts/verify_gaps.py` | logs only; a decision is logged only when it changes, so a long interval is INDETERMINATE, not proof of a gap |
 | Accounting reconciliation | `-Action testbot` (cash against trades), `-Action reconcile`, the preflight reconciliation check | run by hand |
-| Risk sizing correctness | nothing | the approved size is never recomputed; equity at decision time is not stored with the decision |
+| Risk sizing and refusals | `scripts/verify_risk.py` | limits below; it never returns a pass |
 | No unexplained stop of the engine | `runs.log`, `watchdog.log`, incidents | read by hand |
 | Test-bot criteria | PAPER_TEST_BOT.md | read by hand |
 
+## Gap check (`verify_gaps.py`)
+- Counts as a decision: NO_SIGNAL (not a strategy error or rejected signal), EXECUTED, DUPLICATE, RISK_REJECTED. ERROR, BLOCKED and every
+  other line do not count and are printed as operational evidence.
+- VERIFIED rests on the log being complete and genuine. Times are local, without a zone; give `--log-utc-offset` elsewhere.
+- FAILED only when `runs.log` shows the engine stopped for more than 255 minutes. A crash without an exit line gives INDETERMINATE.
+
+## Sizing and refusal check (`verify_risk.py`)
+- The stored approved quantity is overwritten with the order's own quantity before it is recorded, so comparing the two shows nothing. The
+  pre-scaling quantity survives only as audit metadata, written by the same process.
+- Equity is not stored per decision. It is rebuilt as opening cash plus trade flows, and only when no other position was open; otherwise
+  INDETERMINATE. A later fee correction, a cash reset or a wrong opening figure makes the rebuild wrong.
+- `limit=VERIFIED` says the quantity is inside a range (price from the close to 1% above it, the paper script's deviation setting, which is
+  not stored in the database). It does not say the quantity was right for the real quote.
+- `exact=MATCHES RECORDED PRICE` uses the reservation's price, which the bot wrote itself. Consistency, not proof.
+- Refusals: only the kill switch, loss streak, cooldown and open-position count can be rebuilt; the rest are INDETERMINATE. REPRODUCED
+  clears nothing. Entries stopped later by the execution engine (BLOCKED) are not refusals and are not examined here.
+
 ## Not verified at all
 - Fill prices, slippage and fees (the ledger report covers the accounting).
-- Whether the Risk Engine sized correctly. Only that no order exceeds what it approved.
+- Whether the Risk Engine sized correctly from the real quote and equity (see the sizing check above).
 - After a refused or rejected entry the bot and the backtest hold different positions. Later candles are judged against the bot's own
   records, so only the candle of the refusal is listed.
 - Take-profit and time exits that should have happened (this strategy sets no take-profit, and the time stop is disabled).
