@@ -5,6 +5,8 @@ import importlib.util
 import json
 import os
 
+from dewako.persistence.db import Database
+
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 spec = importlib.util.spec_from_file_location("verify_decisions", os.path.join(ROOT, "scripts", "verify_decisions.py"))
 V = importlib.util.module_from_spec(spec)
@@ -51,7 +53,7 @@ def test_every_flat_candle_matches():
     rows = rows_flat_then_breakout()
     cs = V.to_candles(rows)
     logged = {cs[i].t: [("x", "NO_SIGNAL", "no setup")] for i in range(1250, 1260)}
-    out, counts = V.verify(logged, cs, "ETH/USDT")
+    out, counts = V.verify(logged, cs, "ETH/USDT", books=V.Books())
     assert counts == {"MATCH": 10}
 
 
@@ -60,9 +62,10 @@ def test_a_breakout_the_bot_traded_matches_and_one_it_missed_is_a_mismatch():
     cs = V.to_candles(rows)
     assert V.strategy_says(cs[:1256], "ETH/USDT") is True and V.independent(cs[:1256])[0] is True
     traded = {cs[i].t: [("x", "EXECUTED" if i == 1255 else "NO_SIGNAL", "" if i == 1255 else "no setup")] for i in range(1250, 1258)}
-    assert V.verify(traded, cs, "ETH/USDT")[1] == {"MATCH": 8}
+    record = V.Books(signals={V.decision_ids(cs[1255], "ETH/USDT")[0]: "Dewako ETH"})      # the bot records every signal
+    assert V.verify(traded, cs, "ETH/USDT", books=record)[1] == {"MATCH": 8}
     ignored = {cs[i].t: [("x", "NO_SIGNAL", "no setup")] for i in range(1250, 1258)}
-    out, counts = V.verify(ignored, cs, "ETH/USDT")
+    out, counts = V.verify(ignored, cs, "ETH/USDT", books=V.Books())
     assert counts == {"MATCH": 7, "MISMATCH": 1}
     assert [r[0] for r in out if r[1] == "MISMATCH"] == [cs[1255].t]
 
@@ -70,14 +73,14 @@ def test_a_breakout_the_bot_traded_matches_and_one_it_missed_is_a_mismatch():
 def test_a_signal_the_backtest_does_not_see_is_a_mismatch():
     cs = V.to_candles(rows_flat_then_breakout())
     logged = {cs[1252].t: [("x", "RISK_REJECTED", "daily loss limit")]}
-    assert V.verify(logged, cs, "ETH/USDT")[1] == {"MISMATCH": 1}
+    assert V.verify(logged, cs, "ETH/USDT", books=V.Books())[1] == {"MISMATCH": 1}
 
 
 def test_missing_candles_are_reported_as_missed():
     """The 27-28 Nov freeze: four closed candles were never logged."""
     cs = V.to_candles(rows_flat_then_breakout())
     logged = {cs[i].t: [("x", "NO_SIGNAL", "no setup")] for i in (1250, 1251, 1256, 1257)}
-    out, counts = V.verify(logged, cs, "ETH/USDT")
+    out, counts = V.verify(logged, cs, "ETH/USDT", books=V.Books())
     assert counts == {"MATCH": 4, "MISSED": 4}
 
 
@@ -85,19 +88,22 @@ def test_errors_are_not_evaluated_and_a_later_relog_counts():
     cs = V.to_candles(rows_flat_then_breakout())
     logged = {cs[1250].t: [("a", "ERROR", "ConnectError")],
               cs[1251].t: [("a", "ERROR", "ConnectError"), ("b", "NO_SIGNAL", "no setup")]}
-    assert V.verify(logged, cs, "ETH/USDT")[1] == {"NOT_EVALUATED": 1, "MATCH": 1}
+    assert V.verify(logged, cs, "ETH/USDT", books=V.Books())[1] == {"NOT_EVALUATED": 1, "MATCH": 1}
 
 
-def test_open_position_is_not_compared():
+def test_an_open_position_is_compared_with_the_exit_rule():
+    """Replaces a test that fed "position open; entries are not stacked", a line the bot never writes while holding."""
     cs = V.to_candles(rows_flat_then_breakout())
-    logged = {cs[1252].t: [("x", "NO_SIGNAL", "position open; entries are not stacked")]}
-    assert V.verify(logged, cs, "ETH/USDT")[1] == {"POSITION": 1}
+    bought = V.Books(positions=[(1, cs[1251].t, None)])
+    at = (cs[1252].t + H4 + dt.timedelta(seconds=17)).strftime("%Y-%m-%d %H:%M:%S")
+    rows, counts = V.verify({cs[1252].t: [(at, "NO_SIGNAL", "no setup")]}, cs, "ETH/USDT", books=bought, log_utc_offset=0)
+    assert counts == {"MATCH": 1} and rows[0][3] == "hold" and rows[0][8] is True
 
 
 def test_too_little_history_is_a_mismatch_not_a_match():
     cs = V.to_candles(rows_flat_then_breakout(n=1100))
     logged = {cs[1050].t: [("x", "NO_SIGNAL", "no setup")]}
-    assert V.verify(logged, cs, "ETH/USDT")[1] == {"MISMATCH": 1}
+    assert V.verify(logged, cs, "ETH/USDT", books=V.Books())[1] == {"MISMATCH": 1}
 
 
 def test_main_end_to_end_offline(tmp_path, capsys):
@@ -108,6 +114,8 @@ def test_main_end_to_end_offline(tmp_path, capsys):
     (tmp_path / "engine-x.out.log").write_text("ignored\n")
     kj = tmp_path / "k.json"
     kj.write_text(json.dumps(rows))
-    rc = V.main(["--logs", str(tmp_path), "--candles-json", str(kj)])
+    Database(str(tmp_path / "books.db"))                              # the schema, with no positions, orders or signals
+    Database.close_all_idle()
+    rc = V.main(["--logs", str(tmp_path), "--candles-json", str(kj), "--db", str(tmp_path / "books.db")])
     out = capsys.readouterr().out
     assert rc == 1 and "MISMATCH" in out and "summary: MATCH 5, MISMATCH 1" in out
