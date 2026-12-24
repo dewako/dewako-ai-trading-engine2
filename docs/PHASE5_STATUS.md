@@ -48,7 +48,8 @@ the ledger report on the laptop; that later evidence is in `PAPER_QUALIFICATION_
 - **Windows watchdog:** restarts an engine with no bot decision for over 255 min (one 4h candle + 15 min), or with no engine process. A freeze is
   therefore detected after 255-260 min, not at once. It reads the engine log: a bot that stops logging decisions for any reason is restarted.
 - **Linux watchdog:** none on `main`, by owner decision (deferred, see below). The Linux script is in unmerged PR #40.
-- **Decision matching:** compares entries only (exits, stops and position management are not compared); it needs Binance public data from the
+- **Decision matching:** compares entries only (exits, stops and position management are not compared). It does not recognise a held position
+  (found 24 Dec 2026): after an entry its rows can show a false MISMATCH or a false MATCH until the verifier is fixed. It needs Binance public data from the
   machine that runs it; it covers the Dewako ETH 1.0 bot only; NEAR marks a close within 0.05% of a threshold.
 - **Plumbing Test 0.1:** experimental (no LIVE bot, no selector, no live switch); PAPER, ETH/USDT 1h only; its own loss streak and cooldown;
   its fees count against the shared wallet's account-wide limits, so it runs 3-4 days, not 30 (at about 25-35 USDT a day it would reach the
