@@ -201,11 +201,12 @@ def cli(tmp_path, rig, *extra):
     return V.main(["--logs", str(tmp_path), "--bot", BOT, "--candles-json", str(candles), "--log-utc-offset", "0", *extra])
 
 
-def test_command_line_passes_a_correct_round_trip(tmp_path, capsys):
+def test_command_line_reports_a_correct_round_trip_without_findings(tmp_path, capsys):
     rig, ups, quiet, out, after = round_trip(tmp_path)
     rig.run(E - 5, after[-1])
-    assert cli(tmp_path, rig, "--db", rig.db_path) == 0
-    assert "every evaluated candle matches" in capsys.readouterr().out
+    assert cli(tmp_path, rig, "--db", rig.db_path) == 3
+    text = capsys.readouterr().out
+    assert "every evaluated candle matches" in text and "FINDINGS: none" in text and "EXIT 3: routine" in text
 
 
 def test_command_line_fails_closed_without_records(tmp_path, capsys):
@@ -488,8 +489,9 @@ def test_an_interval_without_logged_candles_reports_all_of_them(tmp_path, capsys
 
 def test_a_complete_window_says_so(tmp_path, capsys):
     bars = V.expected_candles(*V.qualification_interval())
-    assert window_cli(tmp_path, [flat_line(b) for b in bars], "--qualification") == 0
+    assert window_cli(tmp_path, [flat_line(b) for b in bars], "--qualification") == 3
     text = capsys.readouterr().out
+    assert "FINDINGS: none" in text and "EXIT 3: routine" in text
     assert "expected 180 distinct candles" in text and "with a decision line 180" in text and "coverage COMPLETE" in text
     assert "MATCH 180" in text
 
@@ -537,7 +539,9 @@ def test_laptop_style_local_log_times_without_an_offset_argument(tmp_path, capsy
     rig.run(E - 5, after[-1])
     (tmp_path / "candles.json").write_text(json.dumps(rig.rows))
     rig.db.close_all_idle()
-    assert V.main(["--logs", str(tmp_path), "--bot", BOT, "--candles-json", str(tmp_path / "candles.json"), "--db", rig.db_path]) == 0
+    assert V.main(["--logs", str(tmp_path), "--bot", BOT, "--candles-json", str(tmp_path / "candles.json"), "--db", rig.db_path]) == 3
+    text = capsys.readouterr().out
+    assert "MISMATCH" not in text.split("summary:")[1].splitlines()[0] and "FINDINGS: none" in text
 
 
 def test_an_order_behind_only_a_blocked_line_is_not_merely_not_evaluated(tmp_path):

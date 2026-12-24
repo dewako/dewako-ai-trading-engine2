@@ -67,15 +67,15 @@ def not_clean(rig, index, status):
 
 
 # ------------------------------------------------------------------ controls: these must stay clean
-def test_a_clean_round_trip_is_clean(tmp_path):
+def test_a_clean_round_trip_has_no_finding(tmp_path):
     rig, out_i, after = round_trip(tmp_path)
     rig.run(E - 5, after[-1])
     rc, out = cli(rig)
-    assert rc == 0 and "no open item" in out, out
+    assert rc == 3 and "FINDINGS: none" in out and "EXIT 3: routine" in out and "no open item" in out, out
     assert "STRATEGY: no divergence" in out and "EXECUTION: no open item" in out and "EVIDENCE: no contradiction" in out
 
 
-def test_a_stop_the_candle_reaches_and_the_monitor_sells_is_clean(tmp_path):
+def test_a_stop_the_candle_reaches_and_the_monitor_sells_has_no_finding(tmp_path):
     r = Rows()
     low = r.add(r.close, l=r.close - 90)
     r.flat(2)
@@ -84,7 +84,7 @@ def test_a_stop_the_candle_reaches_and_the_monitor_sells_is_clean(tmp_path):
     assert rig.monitor_at(rig.candles[E].c - 80)
     rig.run(low, len(r.rows) - 1)
     rc, out = cli(rig)
-    assert rc == 0, out
+    assert rc == 3 and "FINDINGS: none" in out and "EXIT 3: routine" in out, out
 
 
 # ------------------------------------------------------------------ X1b, X2b, X3: the records contradict the log
@@ -300,7 +300,7 @@ def test_a_refused_second_entry_on_a_held_candle_is_put_to_the_owner(tmp_path):
     assert rig.monitor_at(rig.candles[E].c - 80)
     rig.tick_again(H + dt.timedelta(minutes=45), price=rig.candles[up].c * 0.98)
     _, out = cli(rig)
-    assert "does the attempt count?" in out, out
+    assert "ATTEMPTED, no order" in out and "OWNER DECISION" not in out and "ELIGIBILITY: BLOCKED" in out, out
 
 
 # ------------------------------------------------------------------ T2, T3, X10: the owner's decisions, never silently accepted
@@ -321,4 +321,4 @@ def test_entry_outcomes_the_backtest_does_not_have_are_flagged_for_the_owner(tmp
     rc, out = cli(rig)
     assert by[E][0] == "MATCH"                                        # the decision itself; no acceptance rule is invented
     assert rc == 3 and "OWNER DECISION" in out and "every evaluated candle matches" not in out, out
-    assert "NOT ESTABLISHED" in out
+    assert "ELIGIBILITY: BLOCKED" in out

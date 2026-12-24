@@ -20,12 +20,15 @@ or below the 200-day average) is compared instead. Every recorded entry and exit
 by the rule. Positions, orders and signals are read from the paper database, read-only. NOT verified: stop-loss, take-profit and time exits,
 fill prices, and the candle data the bot saw at the time (candles are fetched again).
 
-Three things are reported apart: STRATEGY (was the decision the rule's), EXECUTION (was a required exit and stop carried out) and EVIDENCE
-(do the log and the records agree). Entry refusals are listed as owner decisions. Exit code 0 means no open item in what this script
-checks; it never grants qualification.
+Five outcomes are reported apart for each candle that has something to report: strategy (was the decision the rule's), execution (was
+the required trade carried out), risk (did the Risk Engine refuse), evidence (do the log and the records agree) and qualification.
+Anything UNRESOLVED or INDETERMINATE blocks; there is no switch that waives it. No timing limit is approved, so decision and fill delays
+are reported, not judged, and no run is automatically clean: the exit code is 1 (mismatch), 2 (nothing verified) or 3 (not established,
+whether routine or with findings; the FINDINGS and EXIT lines say which). This script never grants qualification.
 
 usage (on the laptop, from the repo folder):
   ..\\.venv\\Scripts\\python.exe scripts\\verify_decisions.py --logs "$HOME\\Documents\\DEWAKO-AI\\paper-state\\logs"
+  --explanations FILE   JSON {"candle open time": "reason"} for MISSED / NOT_EVALUATED candles; shown, never changes a status
   options: --db FILE  --bot dewako-eth-paper  --since 2026-12-23T08:00  --until 2027-01-22T04:00  --log-utc-offset 4
            --qualification (the approved window: exactly 180 candles)  --expect N
            --candles-json FILE (offline, for tests)  --verbose (every row, not only problems)
@@ -61,6 +64,16 @@ NEAR_PCT = 0.05
 REL_TOL = 1e-9                              # floating-point noise only, the same figure as dewako/risk/sizing.py; not an acceptance margin
 # A log outcome after which the bot's order can have filled
 REACHED_EXCHANGE = ("EXECUTED", "DUPLICATE", "UNRESOLVED", "FAILED")
+# The approved rule for late decisions and fills. None: nothing is approved, so no run is automatically clean. Changing this needs the
+# owner's approval of a policy; it is deliberately not a command-line option, and no threshold is applied to earlier evidence.
+TIMING_POLICY = None
+NOT_CHECKED = (
+    "gaps: the pass rule of no gap over 255 minutes without a bot decision. No script checks it over the window; the watchdog",
+    "  restarts an engine that is stale while it runs and writes ALERT in its log",
+    "accounting reconciliation across the whole ledger: `-Action testbot` (report) compares cash with the trades; `-Action reconcile`",
+    "risk sizing correctness: only that no order exceeds what the Risk Engine approved; the approved size is not recomputed",
+    "unexplained stops of the engine, incidents, and the test-bot criteria",
+)
 EXIT_MONITOR = "ExitMonitor"                # stop / take-profit / time exits: not strategy decisions, so not compared here
 # The approved paper qualification (docs/PAPER_QUALIFICATION_BASELINE_2026-12-23.md). Its candles are those closing inside it.
 QUALIFICATION_WINDOW = ("2026-12-23T11:46:08+00:00", "2027-01-22T11:46:08+00:00")
@@ -79,7 +92,7 @@ class Books:
     """The bot's own position, order and signal records. `problems` lists contradictions; with any, nothing is reported as a match.
     (A plain class: tests load this script by path, where dataclass cannot resolve the module.)"""
 
-    def __init__(self, positions=None, orders=None, signals=None, problems=None, levels=None, links=None, risk=None, stops=None):
+    def __init__(self, positions=None, orders=None, signals=None, problems=None, levels=None, links=None, risk=None, stops=None, filled_at=None):
         self.positions = list(positions or [])       # (id, opened_at, closed_at or None)
         self.orders = dict(orders or {})             # signal_id -> [dict(id, side, state, quantity, filled, at)]
         self.signals = dict(signals or {})           # signal_id -> strategy_id
@@ -88,6 +101,7 @@ class Books:
         self.links = dict(links or {})               # order id -> position id
         self.risk = dict(risk or {})                 # signal_id -> [reasons] of each refusal by the Risk Engine
         self.stops = dict(stops or {})               # signal_id -> the stop price stored with the signal
+        self.filled_at = dict(filled_at or {})       # order id -> time of its last recorded trade
 
     def held_at(self, t: dt.datetime) -> bool:
         return any(o <= t and (c is None or c > t) for _, o, c in self.positions)
@@ -129,6 +143,8 @@ def load_books(path: str, bot: str, environment: str = "PAPER") -> Books:
                                        "WHERE o.bot_id=? AND r.approved=1", (bot,)).fetchall())
             traded = dict(c.execute("SELECT t.order_id, SUM(t.quantity) FROM trades t JOIN orders o ON o.id=t.order_id "
                                     "WHERE o.bot_id=? GROUP BY t.order_id", (bot,)).fetchall())
+            last_fill = dict(c.execute("SELECT t.order_id, MAX(t.created_at) FROM trades t JOIN orders o ON o.id=t.order_id "
+                                       "WHERE o.bot_id=? GROUP BY t.order_id", (bot,)).fetchall())
             sizes = dict(c.execute("SELECT id, quantity FROM positions WHERE bot_id=? AND environment=?", (bot, environment)).fetchall())
             refusals = c.execute("SELECT signal_id, reasons FROM risk_decisions WHERE bot_id=? AND approved=0 ORDER BY decided_at",
                                  (bot,)).fetchall()
@@ -140,6 +156,7 @@ def load_books(path: str, bot: str, environment: str = "PAPER") -> Books:
         raise BooksUnreadable(f"the database could not be read ({e})") from None
     books = Books(signals={row[0]: row[1] for row in signals}, stops={row[0]: row[2] for row in signals})
     levels_of = {row[0]: (row[2], row[3]) for row in signals}
+    books.filled_at = {oid: _utc(t) for oid, t in last_fill.items() if t}
     for sid, reasons in refusals:
         books.risk.setdefault(sid, []).append(", ".join(json.loads(reasons)))
     for oid, side, state, filled, intent, sid, quantity, created in orders:
@@ -507,39 +524,67 @@ def _transitions_and_monitor_exits(candles, books: Books, since, until) -> list[
     return out
 
 
-def _item(bar, axis, text):
-    return dict(bar=bar, axis=axis, text=text)
+def _item(bar, axis, text, *, state=None, due=None, decision=False, unresolves=False):
+    """axis: EXECUTION, RISK or REENTRY. state: what happened to the trade. due: the trade the rule required. decision: the owner must
+    say how it counts. unresolves: a MATCH on this candle becomes UNRESOLVED."""
+    return dict(bar=bar, axis=axis, text=text, state=state, due=due, decision=decision, unresolves=unresolves)
 
 
-def _decision_items(bar, entries, cs, symbol: str, books: Books) -> list[dict]:
-    """Open items for one closed candle: a required exit that was not done cleanly (EXECUTION), or an entry that did not happen as the
-    backtest makes it (OWNER: no criterion says how that counts)."""
+def _decision_items(bar, entries, cs, symbol: str, books: Books, offset) -> list[dict]:
+    """Open items for one closed candle: a required exit or entry that was not carried out, and every second entry on one candle."""
     close_at = bar + H4
     entry_id, exit_id = decision_ids(cs[-1], symbol)
     ind_in, ind_out = independent(cs), independent_exit(cs)
     if ind_in is None or ind_out is None:
         return []
-    refusals = [o for _, o, d in entries or [] if o in ("RISK_REJECTED", "REJECTED", "BLOCKED")]
+    logged = [o for _, o, _ in entries or []]
+    refusals = [o for o in logged if o in ("RISK_REJECTED", "REJECTED", "BLOCKED")]
+    entry_orders = books.orders.get(entry_id, [])
+    entered = any(o["state"] == "FILLED" for o in entry_orders)
     out = []
+
+    def exit_item(text):
+        out.append(_item(bar, "EXECUTION", text, state="NOT DONE", due="exit", unresolves=True))
+
     held = [p for p in books.positions if p[1] <= close_at and (p[2] is None or p[2] > close_at)]
     if held:
         if ind_out[0]:
             exits = books.orders.get(exit_id, [])
-            unseen = not any(o not in NOT_EVALUATED for _, o, _ in entries or []) and not any(o["state"] == "FILLED" for o in exits)
+            unseen = not any(o not in NOT_EVALUATED for o in logged) and not any(o["state"] == "FILLED" for o in exits)
             if unseen or any(p[2] is None or p[2] >= close_at + H4 for p in held):
-                out.append(_item(bar, "EXECUTION", "a required exit was not done by the strategy: the candle was not evaluated, or the position stayed open"))
+                exit_item("a required exit was not done by the strategy: the candle was not evaluated, or the position stayed open")
             if any(o["state"] != "FILLED" for o in exits) or (refusals and (exit_id in books.signals or not entries)):
-                out.append(_item(bar, "EXECUTION", "a required exit was refused, rejected or only partly filled"))
+                exit_item("a required exit was refused, rejected or only partly filled")
             elif refusals and entry_id not in books.signals:
-                out.append(_item(bar, "EXECUTION", "a required exit was refused or could not be evaluated"))
-        if entry_id in books.signals and not any(o["state"] == "FILLED" for o in books.orders.get(entry_id, [])):
-            out.append(_item(bar, "OWNER", "a second entry was attempted on a held candle and placed no filled order: does the attempt count?"))
-    elif ind_in[0]:
-        entries_on_record = books.orders.get(entry_id, [])
-        if not any(o["state"] == "FILLED" for o in entries_on_record):
-            out.append(_item(bar, "OWNER", "the backtest enters on this candle and the bot holds nothing"))
-        elif refusals or any(o["state"] != "FILLED" for o in entries_on_record):
-            out.append(_item(bar, "OWNER", "the entry was filled after a refusal or rejection; the backtest enters at the close"))
+                exit_item("a required exit was refused or could not be evaluated")
+        if entry_id in books.signals:
+            what = ("TRADED" if entered else "ATTEMPTED, order not filled" if entry_orders else "ATTEMPTED, no order")
+            out.append(_item(bar, "REENTRY", f"{what}: a second entry on a candle at whose close a position was held "
+                                             f"(log: {', '.join(logged) or 'no line'})"))
+        return out
+    if ind_in[0]:
+        if not entered:
+            if "RISK_REJECTED" in logged:
+                out.append(_item(bar, "RISK", "the Risk Engine refused the entry; the backtest enters at the close and the bot holds nothing",
+                                 state="NOT DONE", due="entry", decision=True))
+            else:
+                out.append(_item(bar, "EXECUTION", "the backtest enters on this candle and the bot holds nothing",
+                                 state="NOT DONE", due="entry", decision=True))
+        elif refusals or any(o["state"] != "FILLED" for o in entry_orders):
+            out.append(_item(bar, "EXECUTION", "the entry was filled after a refusal or rejection; the backtest enters at the close",
+                             state="FILLED AFTER REFUSAL", decision=True))
+            if "RISK_REJECTED" in logged:
+                out.append(_item(bar, "RISK", "the Risk Engine refused the entry before it was filled", decision=True))
+    # Bought, stopped out, and the same candle's signal came again: the engine's duplicate guard placed nothing, but it was attempted
+    opened = {books.links.get(o["id"]) for o in entry_orders if o["filled"] > 0}
+    for sid, orders in books.orders.items():
+        if books.signals.get(sid) != EXIT_MONITOR or sid.split(":")[2:3] != ["STOP"]:
+            continue
+        for sale in orders:
+            if sale["state"] == "FILLED" and books.links.get(sale["id"]) in opened and any(
+                    o == "DUPLICATE" and _log_time(at, offset) > sale["at"] for at, o, _ in entries or []):
+                out.append(_item(bar, "REENTRY", "ATTEMPTED, no order: the same entry came again after a stop and the duplicate guard "
+                                                 "refused it", decision=True))
     return out
 
 
@@ -567,15 +612,17 @@ def _stop_items(candles, books: Books, since, until, now) -> list[dict]:
             if not inside(bar):
                 continue
             if o["state"] != "FILLED":
-                out.append(_item(bar, "EXECUTION", f"{reason.lower()} exit order {o['id']} {o['state']}"))
+                out.append(_item(bar, "EXECUTION", f"{reason.lower()} exit order {o['id']} {o['state']}", state="NOT DONE", unresolves=True))
                 continue
             stop, take = books.levels.get(pid, (None, None))
             candle = by_t.get(bar + H4)
             level = stop if reason == "STOP" else take if reason == "TAKE_PROFIT" else None
             if reason not in ("STOP", "TAKE_PROFIT"):
-                out.append(_item(bar, "EXECUTION", f"exit order {o['id']} ({reason}) cannot be checked against price"))
+                out.append(_item(bar, "EXECUTION", f"exit order {o['id']} ({reason}) cannot be checked against price",
+                                 state="UNPROVEN", unresolves=True))
             elif candle is None or level is None or (candle.l > level if reason == "STOP" else candle.h < level):
-                out.append(_item(bar, "EXECUTION", f"{reason.lower()} exit order {o['id']}: the refetched candle does not show the level reached"))
+                out.append(_item(bar, "EXECUTION", f"{reason.lower()} exit order {o['id']}: the refetched candle does not show the level reached",
+                                 state="UNPROVEN", unresolves=True))
     for pid, opened, closed in books.positions:
         stop = books.levels.get(pid, (None, None))[0]
         for c in candles:
@@ -584,8 +631,10 @@ def _stop_items(candles, books: Books, since, until, now) -> list[dict]:
                 continue
             if closed is not None and any(c.t <= t < end for t in stop_sales.get(pid, [])):
                 continue
+            held = ("the position was held for the whole candle" if opened <= c.t and (closed is None or closed >= end) else
+                    "it was held for only part of the candle, so whether the level was reached while held cannot be established")
             out.append(_item(c.t, "EXECUTION", f"stop level {stop:.8g} reached by the candle (low {c.l:.8g}) and no stop exit is recorded "
-                                               f"for position {pid}"))
+                                               f"for position {pid}; {held}", state="UNPROVEN", unresolves=True))
     return out
 
 
@@ -634,12 +683,12 @@ def verify(logged, candles, symbol: str, since: dt.datetime | None = None, now: 
         close, avg, level = (ind[1], ind[2], ind[3]) if ind else (None, None, None)
         rows.append((bar, status, got, exp, close, avg, level, note, holding))
         if cs is not None:
-            found_items += _decision_items(bar, entries, cs, symbol, books)
+            found_items += _decision_items(bar, entries, cs, symbol, books, log_utc_offset)
         if events is not None:
             events.extend(found)
     found_items += _stop_items(candles, books, since, until, now)
     for n, row in enumerate(rows):
-        open_here = [i["text"] for i in found_items if i["bar"] == row[0] and i["axis"] == "EXECUTION"]
+        open_here = [i["text"] for i in found_items if i["bar"] == row[0] and i["unresolves"]]
         if open_here and row[1] in ("MATCH", "NEAR"):               # other statuses are already not a clean match
             rows[n] = row[:1] + ("UNRESOLVED",) + row[2:7] + ("; ".join(open_here + ([row[7]] if row[7] else [])),) + row[8:]
     for row in rows:
@@ -649,6 +698,60 @@ def verify(logged, candles, symbol: str, since: dt.datetime | None = None, now: 
     if events is not None:
         events.extend(_transitions_and_monitor_exits(candles, books, since, until))
     return rows, counts
+
+
+def candle_outcomes(row, items, candle, symbol: str, books: Books, explained: bool) -> dict:
+    """The five outcomes of one reported candle, kept apart. A correct decision (strategy OK) says nothing about the trade."""
+    bar, status = row[0], row[1]
+    here = [i for i in items if i["bar"] == bar]
+    ids = decision_ids(candle, symbol) if candle is not None else ()
+    strategy = "DIVERGENT" if status == "MISMATCH" else "NOT JUDGED" if status in ("INDETERMINATE", "MISSED", "NOT_EVALUATED") else "OK"
+    states = [i["state"] for i in here if i["state"]]
+    filled = any(o["filled"] > 0 for sid in ids for o in books.orders.get(sid, []))
+    filled = filled or any(o["filled"] > 0 and bar + H4 <= o["at"] < bar + 2 * H4 for sid, orders in books.orders.items()
+                           if books.signals.get(sid) == EXIT_MONITOR for o in orders)
+    execution = next((x for x in ("NOT DONE", "UNPROVEN", "FILLED AFTER REFUSAL") if x in states), "FILLED" if filled else "NOTHING DUE")
+    refused = any(books.risk.get(sid) for sid in ids) or any(i["axis"] == "RISK" for i in here)
+    mine = [f"order {o['id']} " for sid in ids for o in books.orders.get(sid, [])]
+    over = any("Risk Engine" in p and p.startswith(tuple(mine)) for p in books.problems) if mine else False
+    risk = "APPROVAL VIOLATION" if over else "REFUSED" if refused else "NO REFUSAL"
+    evidence = "CONTRADICTORY" if books.problems else "NOT CONCLUSIVE" if status == "INDETERMINATE" else "CONSISTENT"
+    if status in ("MISMATCH", "INDETERMINATE", "UNRESOLVED") or here or (status in ("MISSED", "NOT_EVALUATED") and not explained):
+        qualification = "BLOCKED"
+    elif status in ("MISSED", "NOT_EVALUATED"):
+        qualification = "EXPLANATION AWAITS THE OWNER"
+    else:
+        qualification = "NO FINDING"
+    return dict(strategy=strategy, execution=execution, risk=risk, evidence=evidence, qualification=qualification)
+
+
+def timing_lines(rows, logged, books: Books, candles_by_t, symbol: str, offset) -> list[str]:
+    """Delays after the candle close, as facts. No threshold is applied."""
+    out, lags = [], []
+    for row in rows:
+        bar = row[0]
+        if bar in logged:
+            lags.append(((_log_time(logged[bar][0][0], offset) - bar - H4).total_seconds() / 60, bar))
+        if bar not in candles_by_t:
+            continue
+        for side, sid in zip(("entry", "exit"), decision_ids(candles_by_t[bar], symbol)):
+            for o in books.orders.get(sid, []):
+                fill = books.filled_at.get(o["id"])
+                done = f"filled {(fill - bar - H4).total_seconds() / 60:.0f} min after the close" if fill else "not filled"
+                out.append(f"{bar:%m-%d %H:%M} {side} order {o['id']}: placed {(o['at'] - bar - H4).total_seconds() / 60:.0f} min "
+                           f"after the close, {done}")
+    if lags:
+        worst, bar = max(lags)
+        out.insert(0, f"longest first decision: {worst:.0f} min after the close ({bar:%m-%d %H:%M})")
+    return out
+
+
+def load_explanations(path: str) -> dict[dt.datetime, str]:
+    with open(path, encoding="utf-8-sig") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not all(isinstance(v, str) and v.strip() for v in data.values()):
+        raise ValueError("it must be an object of candle open time -> reason")
+    return {_utc(k): v.strip() for k, v in data.items()}
 
 
 def main(argv=None, now: dt.datetime | None = None) -> int:
@@ -665,6 +768,7 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
     ap.add_argument("--expect", type=int, help="stop unless the requested interval has exactly this many distinct candles")
     ap.add_argument("--log-utc-offset", type=float, help="hours the log's local time is ahead of UTC (default: this computer's zone)")
     ap.add_argument("--candles-json", help="Binance kline rows in a JSON file instead of fetching (offline use, tests)")
+    ap.add_argument("--explanations", help="JSON file of candle open time -> reason, for MISSED / NOT_EVALUATED candles")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args(argv)
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -682,6 +786,11 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
     wanted = expected_candles(since, until) if since and until else None
     if a.expect is not None and (wanted is None or len(set(wanted)) != a.expect):
         print(f"nothing verified: the interval has {len(set(wanted or []))} distinct candles, not {a.expect}")
+        return 2
+    try:
+        explanations = load_explanations(a.explanations) if a.explanations else {}
+    except (OSError, ValueError) as e:
+        print(f"nothing verified: the explanations file could not be used ({e})")
         return 2
     paths = [p for p in glob.glob(os.path.join(a.logs, "engine-*.log")) if not p.endswith(".out.log")]
     logged = parse_logs(paths, a.bot)
@@ -745,27 +854,73 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
         return 2
     bad, unsure = counts.get("MISMATCH", 0), counts.get("INDETERMINATE", 0) + len(books.problems)
     execution = [i for i in items if i["axis"] == "EXECUTION"]
-    owner = [i for i in items if i["axis"] == "OWNER"]
+    refused = [i for i in items if i["axis"] == "RISK"]
+    reentries = [i for i in items if i["axis"] == "REENTRY"]
+    decisions = [i for i in items if i["decision"]]
     complete = complete and not counts.get("MISSED") and not counts.get("NOT_EVALUATED")
-    print(f"STRATEGY: {f'{bad} candle(s) MISMATCH' if bad else 'no divergence among the candles judged'}")
-    print(f"EXECUTION: {f'{len(execution)} open item(s)' if execution else 'no open item'}")
-    for i in execution:
-        print(f"  {i['bar']:%m-%d %H:%M} {i['text']}")
-    print(f"EVIDENCE: {f'{unsure} contradiction or unjudged item(s)' if unsure else 'no contradiction found'}")
+    by_t = {c.t: c for c in candles}
+    per_candle = {r[0]: candle_outcomes(r, items, by_t.get(r[0]), a.symbol, books, r[0] in explanations) for r in out}
+
+    def listing(title, lines):
+        print(title)
+        for line in lines:
+            print(f"  {line}")
+
+    shown = [f"{bar:%m-%d %H:%M} " + " | ".join(f"{k}={v}" for k, v in o.items())
+             for bar, o in per_candle.items() if a.verbose or o["qualification"] != "NO FINDING"]
+    listing(f"OUTCOMES (candles with something to report: {len(shown)})", shown)
+    listing(f"STRATEGY: {f'{bad} candle(s) MISMATCH' if bad else 'no divergence among the candles judged'}", [])
+    listing(f"EXECUTION: {f'{len(execution)} open item(s)' if execution else 'no open item'}",
+            [f"{i['bar']:%m-%d %H:%M} {i['text']}" for i in execution])
+    violations = [p for p in books.problems if "Risk Engine" in p]
+    listing(f"RISK: {len(refused)} refusal(s) of a required entry, {len(violations)} order(s) without or above approval",
+            [f"{i['bar']:%m-%d %H:%M} {i['text']}" for i in refused] + violations)
+    listing(f"EVIDENCE: {f'{unsure} contradiction or unjudged item(s)' if unsure else 'no contradiction found'}", [])
+    listing(f"RE-ENTRY: {len(reentries)} second entr(y/ies) on one candle, attempts and trades",
+            [f"{i['bar']:%m-%d %H:%M} {i['text']}" for i in reentries])
+    listing("TIMING (no timing limit is approved: reported, not judged)",
+            timing_lines(out, logged, books, by_t, a.symbol, a.log_utc_offset))
+    gaps = []
+    for row in out:
+        if row[1] in ("MISSED", "NOT_EVALUATED"):
+            due = sorted({i["due"] for i in items if i["bar"] == row[0] and i["due"]})
+            consequence = ("cannot be established" if row[0] not in by_t else
+                           " and ".join(f"required {d} missed" for d in due) + " (an explanation does not excuse it)" if due else
+                           "no entry or exit was due")
+            gaps.append(f"{row[0]:%m-%d %H:%M} {row[1]} explanation: {explanations.get(row[0], 'none on record')} | "
+                        f"consequence: {consequence}")
+    listing(f"MISSED / NOT_EVALUATED: {len(gaps)}", gaps)
+    for bar in sorted(set(explanations) - {r[0] for r in out if r[1] in ("MISSED", "NOT_EVALUATED")}):
+        print(f"  explanation for {bar:%m-%d %H:%M} matches no MISSED or NOT_EVALUATED candle: ignored")
     print(f"COVERAGE: {'every requested candle evaluated' if complete else 'INCOMPLETE (missed, not evaluated or not yet closed)'}")
-    if owner:
-        print(f"OWNER DECISION required ({len(owner)}): no criterion says how these count")
-        for i in owner:
-            print(f"  {i['bar']:%m-%d %H:%M} {i['text']}")
+    if decisions:
+        listing(f"OWNER DECISION required ({len(decisions)}): no approved rule says how these count",
+                [f"{i['bar']:%m-%d %H:%M} {i['text']}" for i in decisions])
+    listing("NOT CHECKED by this script (each still has to be shown for the qualification):", NOT_CHECKED)
+
+    blocked = {bar for bar, o in per_candle.items() if o["qualification"] == "BLOCKED"} | {i["bar"] for i in items}
+    findings = len(blocked) or (1 if books.problems else 0)
+    awaiting = sum(1 for o in per_candle.values() if o["qualification"] == "EXPLANATION AWAITS THE OWNER")
     print("RESULT: " + ("MISMATCH - the live bot did not decide what the backtest decides; send this output" if bad else
                         "INDETERMINATE - some candles cannot be judged from the records; this is not a pass" if unsure else
-                        "UNRESOLVED - an exit or stop is not shown to have worked; this is not a pass" if execution else
-                        "no mismatch, but owner decisions are open; this is not a pass" if owner else
+                        "UNRESOLVED - an exit or stop is not shown to have worked; this is not a pass" if any(i["unresolves"] for i in items) else
+                        "trades required by the rule are not all shown as carried out; this is not a pass" if findings else
                         "no mismatch among the candles checked, but coverage is INCOMPLETE" if not complete else
                         "every evaluated candle matches the backtest"))
-    clean = not (bad or unsure or execution or owner) and complete
-    print("ELIGIBILITY: " + ("no open item in what this script checks. It does not check gaps, the test-bot criteria or reconciliation."
-                             if clean else "NOT ESTABLISHED. This script neither passes nor fails the qualification."))
+    print(f"FINDINGS: {f'{findings} candle(s) block qualification' if findings else 'none'}")
+    clean = not findings and complete and TIMING_POLICY is not None
+    if bad:
+        print("EXIT 1: mismatch")
+    elif findings:
+        print("EXIT 3: findings that need review")
+    elif not clean:
+        pending = [t for t in wanted or [] if t + H4 > now]
+        why = (["the timing policy is not approved"] if TIMING_POLICY is None else [])
+        why += [f"{len(pending)} candle(s) not yet closed"] if pending else []
+        why += [f"{awaiting} explanation(s) await the owner"] if awaiting else []
+        print("EXIT 3: routine - no finding; not clean only because " + ", ".join(why or ["coverage is incomplete"]))
+    print("ELIGIBILITY: " + ("BLOCKED. Automatic qualification is blocked by the findings; this script has no waiver." if findings else
+                             "NOT ESTABLISHED. This script neither passes nor fails the qualification."))
     return 1 if bad else 0 if clean else 3
 
 

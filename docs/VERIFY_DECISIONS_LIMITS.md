@@ -24,27 +24,49 @@ The bot does not store the candles it decided on. The verifier downloads them fr
   Run the verifier in the time zone the log was written in, or give `--log-utc-offset`.
 - A decision identical to the previous one is not logged again, so the report lists changes of outcome, not every worker tick.
 
-## What is reported, and what exit code 0 means
-STRATEGY (was the decision the rule's), EXECUTION (was a required exit and stop carried out), EVIDENCE (do the log and records agree),
-COVERAGE and OWNER DECISION are reported apart. Exit 1: a MISMATCH. Exit 3: anything else open, including incomplete coverage and an
-interim run. Exit 0: no open item in what the script checks. It never grants qualification: gaps between decisions, the test-bot criteria
-and reconciliation are not checked here.
+## What is reported
+For each candle with something to report: strategy, execution, risk, evidence and qualification, printed apart. A correct strategy
+decision does not say the trade happened. `MATCH` and `NEAR` are about the decision only.
 
-- `UNRESOLVED` replaces MATCH or NEAR when a required exit was refused, rejected, partly filled or not done, or a stop is not supported
-  by the candles. The qualification criteria name neither UNRESOLVED nor INDETERMINATE; how they count is the owner's decision.
-- Entry refusals, rejections and late fills keep MATCH (the decision was right) and are listed as owner decisions. No criterion says how
-  they count. So does a re-entry attempt on a held candle that placed no order.
+- `UNRESOLVED` (a required exit or stop is not shown to have worked) and `INDETERMINATE` (records or log contradict) block
+  qualification. Neither is turned into MATCH and the script has no waiver.
+- A required entry or exit that was refused, rejected, not done, or filled only after a refusal blocks. Where no approved rule says how it
+  counts, it is also listed as an owner decision.
+- A second entry attempt on one candle is listed with or without an order, including one the duplicate guard stopped after a stop-out.
+- `--explanations FILE` (JSON: candle open time to reason) is printed beside a MISSED or NOT_EVALUATED candle. It never changes a
+  status and never excuses a required trade that was missed. Without an explanation the candle blocks.
+
+## Exit codes
+- 1: a MISMATCH. 2: nothing could be verified.
+- 3: everything else. `EXIT 3: routine` with `FINDINGS: none` means no finding; `EXIT 3: findings that need review` means there are some.
+- 0: cannot occur now. No timing limit is approved, so no run is automatically clean (`TIMING_POLICY` in the script; not an option).
+- `-Action verify` on Windows does not pass `--qualification`, so it also reports candles before the window. Judge the window with
+  `--qualification`.
 
 ## Stops
 - A stop level reached by a candle's low, with no filled stop exit recorded, is UNRESOLVED. So is a stop sale when the refetched candle
   does not show the level reached. The engine triggers on the bid and a candle shows traded prices, so either can be innocent.
-- A candle does not say when its low happened. The candle in which a position was opened, or closed by a strategy exit, can be flagged
-  for a low that came before the entry or after the exit. This is a known false alarm that needs a manual look.
+- A candle does not say when its low happened. Where the position was held for only part of the candle (opened in it, or closed by a
+  strategy exit), the report says it cannot be established. This includes the candle after an exit sold below the stop level, seconds
+  into that candle. It is a known false alarm that needs a manual look.
 - A monitor that was late but sold inside the same candle is not detected.
 
+## Timing
+Delays of the first decision and of each strategy fill after the close are printed. None is judged: no approved limit exists for one
+decision, and none is applied to earlier evidence.
+
+## Qualification checks outside this script
+Each must be shown separately. A run of this script shows none of them.
+
+| Check | Where it can be seen | Gap |
+|---|---|---|
+| No gap over 255 minutes without a bot decision | the watchdog acts at run time and writes ALERT in `watchdog.log` | no script checks the rule over the whole window |
+| Accounting reconciliation | `-Action testbot` (cash against trades), `-Action reconcile`, the preflight reconciliation check | run by hand |
+| Risk sizing correctness | nothing | the approved size is never recomputed; equity at decision time is not stored with the decision |
+| No unexplained stop of the engine | `runs.log`, `watchdog.log`, incidents | read by hand |
+| Test-bot criteria | PAPER_TEST_BOT.md | read by hand |
+
 ## Not verified at all
-- Timing: a first decision or fill hours after the close is not flagged. No criterion or specification sets a limit per decision, and the
-  255-minute rule about gaps is not checked by this script.
 - Fill prices, slippage and fees (the ledger report covers the accounting).
 - Whether the Risk Engine sized correctly. Only that no order exceeds what it approved.
 - After a refused or rejected entry the bot and the backtest hold different positions. Later candles are judged against the bot's own

@@ -100,7 +100,7 @@ def test_a_rejected_entry_is_a_correct_decision_and_a_failed_execution(tmp_path)
     rig.run(E - 5, E + 3)
     _, out = cli(rig)
     line = outcomes(out, rig, E)
-    for part in ("strategy=OK", "execution=NOT DONE", "risk=OK", "qualification=BLOCKED"):
+    for part in ("strategy=OK", "execution=NOT DONE", "risk=NO REFUSAL", "qualification=BLOCKED"):
         assert part in line, line
     assert "EXECUTION: no open item" not in out and "ELIGIBILITY: BLOCKED" in out
 
@@ -224,3 +224,13 @@ def test_the_report_names_the_checks_it_does_not_make(tmp_path):
     outside = section(out, "NOT CHECKED")
     for words in ("255 minutes", "reconciliation", "sizing", "test-bot"):
         assert words in outside, outside
+
+
+def test_an_order_over_approval_is_shown_on_its_own_candle_only(tmp_path):
+    rig, out_i, after = round_trip(tmp_path)
+    rig.run(E - 5, after[-1])
+    rig.sql("UPDATE risk_decisions SET quantity=quantity/2 WHERE risk_decision_id IN "
+            "(SELECT i.risk_decision_id FROM execution_intents i JOIN orders o ON o.intent_id=i.id WHERE o.side='BUY')")
+    _, out = cli(rig)
+    assert "risk=APPROVAL VIOLATION" in outcomes(out, rig, E)
+    assert "APPROVAL VIOLATION" not in outcomes(out, rig, out_i)
