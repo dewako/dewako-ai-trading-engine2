@@ -126,7 +126,8 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
             unreadable.append(f"log lines contradict runs.log: {len(during)} line(s) while the engine is recorded as stopped since "
                               f"{stop.isoformat()}")
         x = max(stop, since)
-        y = min([t for t in (start, end) if t is not None] + [t for t in decisions if t > stop])
+        # any later line, decision or not, shows the engine running: the recorded stop is established only up to it
+        y = min([t for t in (start, end) if t is not None] + [t for t in decisions if t > stop] + during)
         if y - x > LIMIT:
             down.append((x, y))
     if end <= since or (not inside and not down):
