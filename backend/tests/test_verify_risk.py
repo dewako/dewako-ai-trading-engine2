@@ -1,8 +1,11 @@
 """scripts/verify_risk.py: order sizes and risk refusals recomputed from records, without the Risk Engine's code. Real bot with the
 production sizing headroom, synthetic prices, temporary databases."""
+import datetime as dt
 import json
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import verify_risk as K  # noqa: E402
@@ -10,7 +13,7 @@ import verify_risk as K  # noqa: E402
 from dewako.risk.engine import RiskLimits  # noqa: E402
 from dewako.risk.limits_store import SIZING_HEADROOM  # noqa: E402
 from test_verify_decisions_counterexamples import entry  # noqa: E402
-from verify_rig import BOT, E, Rig, Rows  # noqa: E402
+from verify_rig import BOT, E, H4, Rig, Rows  # noqa: E402
 
 
 def test_the_scripts_own_constants_still_match_the_risk_engine():
@@ -25,20 +28,33 @@ def production_limits(**kw):
                                   "max_exposure_pct": lim.max_exposure_pct * SIZING_HEADROOM})
 
 
-def bought(tmp_path, limits=None):
+def store_limits(rig, version=None, at=None, raw=None, **kw):
+    """A row of the risk_limits history, as the application writes one."""
+    cols, extra = ("", "") if version is None else ("version,", f"{version},")
+    body = raw if raw is not None else json.dumps(RiskLimits(**kw).model_dump())
+    when = (at or rig.candles[0].t).isoformat()
+    rig.sql(f"INSERT INTO risk_limits({cols}limits, changed_by, reason, created_at) VALUES ({extra}'{body}','test','','{when}')")
+
+
+def bought(tmp_path, limits=None, stored=True):
     r = Rows()
     r.flat(2)
     rig = Rig(tmp_path, r, limits=limits or production_limits())
     rig.run(E - 5, E + 2)
+    if stored:
+        store_limits(rig)
     return rig
 
 
-def check(rig, capsys, cash=10000.0):
+def check(rig, capsys, cash=10000.0, start=None, end=None, candles=None, window=None):
     path = rig.dir / "candles.json"
-    path.write_text(json.dumps(rig.rows))
+    path.write_text(json.dumps(rig.rows if candles is None else candles))
+    if window is None:
+        window = ["--window-start", (start or rig.candles[0].t).isoformat(),
+                  "--window-end", (end or rig.candles[-1].t + 2 * H4).isoformat()]
     rig.db.close_all_idle()
     rc = K.main(["--db", rig.db_path, "--bot", BOT, "--candles-json", str(path), "--opening-cash", str(cash),
-                 "--opening-at", rig.candles[0].t.isoformat()])
+                 "--opening-at", rig.candles[0].t.isoformat(), *window])
     return rc, capsys.readouterr().out
 
 
@@ -86,7 +102,7 @@ def test_equity_is_indeterminate_while_another_position_is_open(tmp_path, capsys
     assert rc == 3 and "limit=INDETERMINATE" in order_line(out) and "position was open" in out, out
 
 
-def refused(tmp_path):
+def refused(tmp_path, stored=True):
     """A stopped-out loss, then a breakout while a very long cooldown is running: the Risk Engine refuses it."""
     r = Rows()
     r.flat(1)
@@ -99,8 +115,8 @@ def refused(tmp_path):
     assert rig.monitor_at(rig.candles[E].c - 80)
     rig.run(low, len(r.rows) - 1)
     assert rig.rows_of("SELECT COUNT(*) FROM audit_log WHERE action='RISK_REJECTED'")[0][0] > 0
-    rig.sql("INSERT INTO risk_limits(limits, changed_by, reason, created_at) VALUES "
-            f"('{json.dumps(RiskLimits(cooldown_minutes=10 ** 6).model_dump())}','test','','{rig.candles[0].t.isoformat()}')")
+    if stored:
+        store_limits(rig, cooldown_minutes=10 ** 6)
     return rig, again
 
 
@@ -139,8 +155,7 @@ def test_nothing_to_check_is_not_a_pass(tmp_path, capsys):
 
 
 def set_limits(rig, **kw):
-    rig.sql("INSERT INTO risk_limits(limits, changed_by, reason, created_at) VALUES "
-            f"('{json.dumps(RiskLimits(**kw).model_dump())}','test','','{rig.candles[0].t.isoformat()}')")
+    store_limits(rig, **kw)
 
 
 def test_a_cooldown_refusal_after_the_cooldown_has_passed_is_contradicted(tmp_path, capsys):
@@ -169,3 +184,148 @@ def test_a_stop_of_all_trading_is_reproduced_only_from_the_audit_log(tmp_path, c
             f"('{rig.candles[0].t.isoformat()}','KILL_SWITCH_ENABLED','OK','t')")
     rc, out = check(rig, capsys)
     assert rc == 3 and "refusal REPRODUCED" in out, out
+
+
+# ------------------------------------------------------------------ one window boundary for every evaluated event
+S = dt.timedelta(seconds=1)
+
+
+def close_of(rig, i):
+    return rig.candles[i].t + H4
+
+
+def test_without_a_window_nothing_is_evaluated(tmp_path, capsys):
+    rc, out = check(bought(tmp_path), capsys, window=[])
+    assert rc == 2 and "nothing verified" in out
+
+
+def test_events_before_and_after_the_window_are_counted_but_not_evaluated(tmp_path, capsys):
+    rig, again = refused(tmp_path)
+    rc, out = check(rig, capsys, end=close_of(rig, again) - S)
+    assert "ENTRY ORDERS: 1" in out and "RISK REFUSALS: 0" in out and "OUTSIDE THE WINDOW: 0 order(s), 1 refusal(s)" in out, out
+    rc, out = check(rig, capsys, start=close_of(rig, again) - S)
+    assert "ENTRY ORDERS: 0" in out and "RISK REFUSALS: 1" in out and "OUTSIDE THE WINDOW: 1 order(s), 0 refusal(s)" in out, out
+
+
+def test_an_event_belongs_to_its_candle_not_to_the_time_it_was_written(tmp_path, capsys):
+    rig, again = refused(tmp_path)                         # the refusal is written after the close of its candle
+    rc, out = check(rig, capsys, start=close_of(rig, again))
+    assert rc == 2 and "nothing verified" in out, out
+
+
+def test_a_candle_closing_exactly_at_the_window_end_is_inside(tmp_path, capsys):
+    rig, again = refused(tmp_path)
+    rc, out = check(rig, capsys, end=close_of(rig, again))
+    assert "RISK REFUSALS: 1" in out, out
+
+
+def test_history_before_the_window_is_still_used_to_judge_what_is_inside(tmp_path, capsys):
+    rig, again = refused(tmp_path)
+    rc, out = check(rig, capsys, start=close_of(rig, again) - S)
+    assert "refusal REPRODUCED" in out, out
+
+
+def test_the_qualification_option_evaluates_only_the_approved_window(tmp_path, capsys):
+    rig, _ = refused(tmp_path)
+    rc, out = check(rig, capsys, window=["--qualification"])
+    assert rc == 2 and "nothing verified" in out, out
+
+
+def test_a_refusal_that_cannot_be_placed_on_a_candle_is_not_dropped(tmp_path, capsys):
+    rig, again = refused(tmp_path)
+    rc, out = check(rig, capsys, candles=rig.rows[:again])
+    assert rc == 3 and "refusal INDETERMINATE" in out and "no candle for its signal" in out, out
+
+
+# ------------------------------------------------------------------ historical risk limits are never substituted
+def unestablished(out):
+    assert "limit=INDETERMINATE" in order_line(out) and "exact=INDETERMINATE" in order_line(out), out
+    assert "limits in force cannot be established" in out, out
+
+
+def test_no_stored_version_is_not_replaced_by_the_defaults(tmp_path, capsys):
+    rc, out = check(bought(tmp_path, stored=False), capsys)
+    assert rc == 3
+    unestablished(out)
+
+
+def test_a_version_created_after_the_event_says_nothing_about_it(tmp_path, capsys):
+    rig = bought(tmp_path, stored=False)
+    store_limits(rig, at=rig.candles[-1].t + 10 * H4)
+    rc, out = check(rig, capsys)
+    unestablished(out)
+
+
+def test_a_missing_version_number_around_the_event_is_indeterminate(tmp_path, capsys):
+    rig = bought(tmp_path, stored=False)
+    store_limits(rig, version=1)
+    store_limits(rig, version=3, at=rig.candles[-1].t + 10 * H4)
+    rc, out = check(rig, capsys)
+    unestablished(out)
+
+
+def test_a_gap_entirely_before_the_version_in_force_does_not_matter(tmp_path, capsys):
+    rig = bought(tmp_path, stored=False)
+    store_limits(rig, version=1)
+    store_limits(rig, version=3)
+    rc, out = check(rig, capsys)
+    assert "limit=VERIFIED" in order_line(out), out
+
+
+def test_an_audited_change_that_the_table_does_not_hold_is_indeterminate(tmp_path, capsys):
+    rig = bought(tmp_path)
+    changed = json.dumps({"limits": RiskLimits(risk_per_trade_pct=1.0).model_dump()})
+    rig.sql("INSERT INTO audit_log(created_at, action, result, correlation_id, metadata) VALUES "
+            f"('{rig.candles[1].t.isoformat()}','RISK_LIMITS_CHANGED','OK','t','{changed}')")
+    rc, out = check(rig, capsys)
+    unestablished(out)
+
+
+@pytest.mark.parametrize("raw", ['{"risk_per_trade_pct": 0.5}', "not json", "[]"])
+def test_an_incomplete_or_unreadable_version_is_not_filled_in(tmp_path, capsys, raw):
+    rig = bought(tmp_path, stored=False)
+    store_limits(rig, raw=raw)
+    rc, out = check(rig, capsys)
+    assert rc == 3
+    unestablished(out)
+
+
+def test_versions_written_out_of_time_order_are_indeterminate(tmp_path, capsys):
+    rig = bought(tmp_path, stored=False)
+    store_limits(rig, at=rig.candles[1].t)
+    store_limits(rig, at=rig.candles[0].t)
+    rc, out = check(rig, capsys)
+    unestablished(out)
+
+
+def test_a_refusal_that_depends_on_unknown_limits_is_indeterminate(tmp_path, capsys):
+    rig, _ = refused(tmp_path, stored=False)
+    rc, out = check(rig, capsys)
+    assert rc == 3 and "refusal INDETERMINATE" in out and "limits in force cannot be established" in out, out
+
+
+def test_a_quantity_below_the_range_cannot_be_called_wrong(tmp_path, capsys):
+    rig = bought(tmp_path)                                 # the price-deviation setting is not stored, so a wider one is possible
+    rig.sql("UPDATE orders SET quantity=quantity/2", "DELETE FROM risk_reservations")
+    rc, out = check(rig, capsys)
+    assert rc == 3 and "limit=INDETERMINATE" in order_line(out), out
+
+
+def test_a_recorded_price_beyond_the_scripts_deviation_setting_is_indeterminate(tmp_path, capsys):
+    rig = bought(tmp_path)
+    rig.sql(f"UPDATE risk_reservations SET notional=quantity*{rig.candles[E].c * 1.02}")
+    rc, out = check(rig, capsys)
+    assert "exact=INDETERMINATE" in order_line(out), out
+
+
+# ------------------------------------------------------------------ blocking, and decision apart from execution
+def test_anything_indeterminate_is_reported_as_blocking(tmp_path, capsys):
+    rc, out = check(bought(tmp_path, stored=False), capsys)
+    assert "RESULT: INDETERMINATE - blocks automatic qualification" in out, out
+
+
+def test_a_reproduced_refusal_is_a_completed_decision_that_did_not_execute(tmp_path, capsys):
+    rig, _ = refused(tmp_path)
+    rc, out = check(rig, capsys)
+    text = next(x for x in out.splitlines() if x.startswith("  refusal "))
+    assert "decision=COMPLETED" in text and "execution=NOT PASSED" in text, text

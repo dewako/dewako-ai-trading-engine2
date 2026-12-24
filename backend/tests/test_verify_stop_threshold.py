@@ -117,3 +117,10 @@ def test_the_report_does_not_present_the_approval_comparison_as_independent(tmp_
     rig.run(E - 5, after[-1])
     _, out = cli(rig)
     assert "approved quantity is overwritten" in out
+
+
+def test_a_stop_sale_and_a_missed_stop_in_one_candle_fall_in_the_same_window():
+    books, sold, _ = held(last=95.04)                      # sold now, inside the candle BAR
+    assert sold
+    found = V._stop_items([candle(BAR, low=99.0)], books, BAR, BAR, NOW + H4)
+    assert [i["bar"] for i in found] == [BAR] and "does not show the level reached" in texts(found), texts(found)

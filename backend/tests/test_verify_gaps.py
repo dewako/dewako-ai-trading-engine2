@@ -24,7 +24,7 @@ def check(tmp_path, capsys, lines, end=1000, now=None, runs=None, name="engine-1
     (tmp_path / name).write_text("\n".join(lines) + "\n")
     if runs:
         (tmp_path / "runs.log").write_text("\n".join(f"{T0 + m * M:%Y-%m-%dT%H:%M:%S} {what}" for m, what in runs) + "\n")
-    rc = G.main(["--logs", str(tmp_path), "--bot", BOT, "--since", T0.isoformat(), "--until", (T0 + end * M).isoformat(),
+    rc = G.main(["--logs", str(tmp_path), "--bot", BOT, "--window-start", T0.isoformat(), "--window-end", (T0 + end * M).isoformat(),
                  "--log-utc-offset", "0"], now=now or T0 + (end + 10) * M)
     return rc, capsys.readouterr().out
 
@@ -112,7 +112,7 @@ def test_it_reads_the_lines_the_running_bot_writes(tmp_path, capsys):
         logger.removeHandler(handler)
         logger.setLevel(old)
     now = dt.datetime.now(dt.timezone.utc)
-    rc = G.main(["--logs", str(tmp_path), "--bot", BOT, "--since", (now - 5 * M).isoformat(), "--until", now.isoformat()], now=now + M)
+    rc = G.main(["--logs", str(tmp_path), "--bot", BOT, "--window-start", (now - 5 * M).isoformat(), "--window-end", now.isoformat()], now=now + M)
     assert rc == 0, capsys.readouterr().out
 
 
@@ -122,3 +122,60 @@ def test_the_qualification_option_uses_the_approved_window(tmp_path, capsys):
     rc = G.main(["--logs", str(tmp_path), "--qualification", "--log-utc-offset", "0"], now=start + 10 * M)
     out = capsys.readouterr().out
     assert rc == 3 and result(out) == "PENDING" and "2026-12-23T11:46:08+00:00 to 2027-01-22T11:46:08+00:00" in out
+
+
+# ------------------------------------------------------------------ pressure tests
+def test_a_window_without_a_single_decision_is_never_verified(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(10, "ERROR", "x"), line(100, "BLOCKED", "y")], end=200)
+    assert rc == 3 and result(out) == "INDETERMINATE" and "DECISIONS LOGGED: 0" in out
+
+
+def test_an_engine_down_for_the_whole_window_fails_although_it_logged_nothing(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(-30), line(1100)], end=1000, now=T0 + 1200 * M,
+                    runs=[(-20, "exit pid 1 code 1"), (1050, "start pid 2 log engine-2.log")])
+    assert rc == 1 and result(out) == "FAILED"
+
+
+def test_an_engine_that_never_came_back_fails(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(1), line(200)], end=600, runs=[(201, "exit pid 1 code 1")])
+    assert rc == 1 and result(out) == "FAILED"
+
+
+def test_decisions_outside_the_window_do_not_cover_it(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(-1), line(601)], end=600, now=T0 + 700 * M)
+    assert rc == 2 and "nothing verified" in out
+    rc, out = check(tmp_path, capsys, [line(-1), line(300), line(601)], end=600, now=T0 + 700 * M)
+    assert rc == 3 and result(out) == "INDETERMINATE"
+
+
+def test_decisions_exactly_on_both_edges_count(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(0), line(240), line(495)], end=495)
+    assert rc == 0 and result(out) == "VERIFIED"
+
+
+def test_only_the_part_of_a_stop_inside_the_window_is_counted(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(100), line(340)], end=495,
+                    runs=[(-400, "exit pid 1 code 1"), (90, "start pid 2 log engine-2.log")])
+    assert rc == 0 and result(out) == "VERIFIED"
+
+
+def test_decisions_logged_while_the_engine_is_recorded_as_stopped_are_a_contradiction(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(0), line(200), line(400)], end=400,
+                    runs=[(1, "exit pid 1 code 1"), (399, "start pid 2 log engine-2.log")])
+    assert rc == 3 and result(out) == "INDETERMINATE" and "contradict" in out
+
+
+def test_an_unreadable_run_log_line_is_not_a_crash_and_not_a_pass(tmp_path, capsys):
+    (tmp_path / "runs.log").write_text("\x00\x00\x00 start pid 2 log x\n")
+    rc, out = check(tmp_path, capsys, [line(1), line(200)], end=200)
+    assert rc == 3 and result(out) == "INDETERMINATE" and "runs.log" in out
+
+
+def test_a_window_that_ends_before_it_starts_verifies_nothing(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(1)], end=-5)
+    assert rc == 2 and "nothing verified" in out
+
+
+def test_a_refusal_counts_as_a_completed_decision_and_says_nothing_about_execution(tmp_path, capsys):
+    rc, out = check(tmp_path, capsys, [line(1, "RISK_REJECTED", "cooldown after loss"), line(200)], end=200)
+    assert result(out) == "VERIFIED" and "RISK_REJECTED 1" in out and "not evidence of execution" in out

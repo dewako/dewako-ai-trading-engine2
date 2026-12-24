@@ -10,6 +10,7 @@ import pytest
 from dewako.backtesting.sim_adapter import SimConfig
 from dewako.execution.validation import QuoteGuardConfig
 from test_verify_decisions_counterexamples import cli, entry, round_trip
+from dewako.risk.engine import RiskLimits
 from verify_rig import E, H4, V, Rig, Rows, never_sell
 
 H = dt.timedelta(hours=1)
@@ -234,3 +235,23 @@ def test_an_order_over_approval_is_shown_on_its_own_candle_only(tmp_path):
     _, out = cli(rig)
     assert "risk=APPROVAL VIOLATION" in outcomes(out, rig, E)
     assert "APPROVAL VIOLATION" not in outcomes(out, rig, out_i)
+
+
+# ------------------------------------------------------------------ a completed decision is not a successful execution
+def test_a_refused_entry_is_a_completed_decision_that_still_blocks(tmp_path):
+    r = Rows()
+    r.flat(1)
+    rig = Rig(tmp_path, r, limits=RiskLimits(min_confidence=1.0))
+    rig.run(E - 5, E)
+    rc, out = cli(rig)
+    line = outcomes(out, rig, E)
+    assert "decision=COMPLETED" in line and "execution=NOT DONE" in line and "risk=REFUSED" in line, line
+    assert "qualification=BLOCKED" in line and rc == 3
+
+
+def test_a_candle_that_was_never_evaluated_has_no_completed_decision(tmp_path):
+    rig = entry(tmp_path)
+    rig.run(E - 5, E)
+    rig.run(E + 2, E + 3)
+    _, out = cli(rig)
+    assert "decision=NOT COMPLETED" in outcomes(out, rig, E + 1)
