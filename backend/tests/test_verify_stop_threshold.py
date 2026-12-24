@@ -30,9 +30,14 @@ def held(last=None, opened=None):
     if last is not None:
         pa.set_price("BTC/USDT", last)
         sold = bool(run(monitor(eng).run_once()).exits)
-    if opened is not None:
-        with db.tx() as c:
-            c.execute("UPDATE positions SET opened_at=?", (opened.isoformat(),))
+    # The records are stamped inside BAR: with the wall clock, a run that crosses a 4h boundary files the sale in the next candle.
+    bought, sale = (BAR + dt.timedelta(minutes=1)).isoformat(), (BAR + dt.timedelta(minutes=2)).isoformat()
+    with db.tx() as c:
+        c.execute("UPDATE orders SET created_at=CASE WHEN side='BUY' THEN ? ELSE ? END", (bought, sale))
+        c.execute("UPDATE trades SET created_at=CASE WHEN order_id IN (SELECT id FROM orders WHERE side='BUY') THEN ? ELSE ? END",
+                  (bought, sale))
+        c.execute("UPDATE positions SET opened_at=?", (opened.isoformat() if opened is not None else bought,))
+        c.execute("UPDATE positions SET closed_at=? WHERE closed_at IS NOT NULL", (sale,))
     path = str(db.path)
     return V.load_books(path, "b1"), sold, position(db)
 
