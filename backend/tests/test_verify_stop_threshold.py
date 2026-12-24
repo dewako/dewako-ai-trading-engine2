@@ -1,6 +1,8 @@
 """The verifier's stop and take-profit test must use the paper exchange's own price: the monitor sells when bid = last x (1 - slippage)
 reaches the level. Real PaperAdapter, ExecutionEngine and ExitMonitor on temporary databases; synthetic prices and candles only."""
 import datetime as dt
+import os
+import tempfile
 
 from dewako.core.types import Candle
 from dewako.paper_trading.paper_exchange import PaperAdapter
@@ -21,7 +23,8 @@ def candle(t, low=99.0, high=101.0):
 
 def held(last=None, opened=None):
     """A position with stop 95 and take-profit 110; if `last` is given the real monitor runs once at that last-traded price."""
-    db, target, pa, eng = make()
+    # SQLite in every run, as on the paper laptop: the verifier reads that database file (verify_rig does the same).
+    db, target, pa, eng = make(db_target=os.path.join(tempfile.mkdtemp(), "books.db"))
     assert buy(eng).outcome == "EXECUTED"
     sold = None
     if last is not None:
