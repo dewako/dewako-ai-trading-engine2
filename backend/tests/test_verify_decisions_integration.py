@@ -1,13 +1,17 @@
 """verify_decisions.py against decisions the real bot made (see verify_rig). Synthetic prices only."""
 import datetime as dt
 import json
+import os
 
 import pytest
 
+from dewako.persistence.db import Database
+
 from dewako.backtesting.sim_adapter import SimConfig
+from dewako.execution.validation import QuoteGuardConfig
 from dewako.strategies.dewako_eth import DewakoETH
 from dewako.strategies.helpers import make_exit
-from verify_rig import BOT, E, H4, UTC, V, Rig, Rows, never_sell
+from verify_rig import BOT, E, H4, T0, UTC, V, Rig, Rows, never_sell
 
 H = dt.timedelta(hours=1)
 
@@ -271,3 +275,313 @@ def test_a_decision_on_record_without_its_log_line_is_not_missed(tmp_path):
     open(rig.log_path, "w").write("".join(x for x in lines if f"bar {bar}:" not in x))
     by, counts = rig.verify()
     assert by[E][0] == "INDETERMINATE" and "no log line" in by[E][1]
+
+
+# ------------------------------------------------------------------------------------------- every decision on a candle, by category
+def judged(rig, **kw):
+    rig.db.close_all_idle()
+    events = []
+    logged = V.parse_logs([rig.log_path], BOT)
+    rows, counts = V.verify(logged, list(rig.candles), "ETH/USDT", books=V.load_books(rig.db_path, BOT), log_utc_offset=0, events=events, **kw)
+    return {int((r[0] - T0) / H4): r[1] for r in rows}, counts, events
+
+
+def of(events, candle, category=None):
+    return [e for e in events if int((e["bar"] - T0) / H4) == candle and (category is None or e["category"] == category)]
+
+
+def test_every_decision_line_on_a_candle_is_listed(tmp_path):
+    rig, ups, quiet, out, after = round_trip(tmp_path)
+    rig.run(E - 5, after[-1])
+    by, counts, events = judged(rig)
+    with open(rig.log_path) as f:
+        lines = sum(1 for x in f if "dewako.bots: bot " in x)
+    assert len([e for e in events if e["source"] == "log"]) == lines
+    assert [e["outcome"] for e in of(events, E) if e["source"] == "log"] == ["EXECUTED", "NO_SIGNAL"]
+    assert not [e for e in events if e["category"]]                     # a correct round trip has no finding of any kind
+    assert [e["outcome"] for e in events if e["source"] == "position"] == ["OPENED", "CLOSED"]
+
+
+def test_a_later_decision_on_the_candle_is_judged_at_its_own_time(tmp_path):
+    """After a stop the bot is flat again while the entry rule is met: a later "no setup" there is a divergence of its own."""
+    r = Rows()
+    up = r.up(1)[0]
+    rig = Rig(tmp_path, r)
+    rig.run(E - 5, up)
+    assert rig.monitor_at(rig.candles[E].c - 80)
+    with open(rig.log_path) as f:
+        later = V.parse_logs([rig.log_path], BOT)[rig.candles[up].t][0]
+    stamp = (rig.candles[up].t + H4 + 2 * H).strftime("%Y-%m-%d %H:%M:%S,000")
+    with open(rig.log_path, "a") as f:                                  # hand-made on purpose: the bot itself would re-enter here
+        f.write(f"{stamp} INFO dewako.bots: bot {BOT} bar {rig.candles[up].t.isoformat()}: NO_SIGNAL (no setup)\n")
+    by, counts, events = judged(rig)
+    assert later[1] == "NO_SIGNAL" and by[up] == "MISMATCH"
+    assert any("entry rule was met while flat" in e["detail"] for e in of(events, up, "STRATEGY"))
+
+
+def test_stop_exit_is_listed_with_the_candle_range_it_is_checked_against(tmp_path):
+    r = Rows()
+    quiet = r.flat(1, r.close - 10)[0]
+    after = r.add(r.close - 70, l=r.close - 90)
+    rig = Rig(tmp_path, r)
+    rig.run(E - 5, quiet)
+    assert rig.monitor_at(rig.candles[E].c - 80)
+    rig.run(after, after)
+    by, counts, events = judged(rig)
+    stop = [e for e in events if e["source"] == "exit monitor"]
+    assert len(stop) == 1 and stop[0]["outcome"] == "STOP" and "reached" in stop[0]["detail"] and "NOT reached" not in stop[0]["detail"]
+    assert [e["outcome"] for e in events if e["source"] == "position"] == ["OPENED", "CLOSED"]
+
+
+def test_stop_exit_the_refetched_candle_does_not_reach_is_said(tmp_path):
+    r = Rows()
+    quiet = r.flat(1, r.close - 10)[0]
+    after = r.flat(1, r.close)[0]
+    rig = Rig(tmp_path, r)
+    rig.run(E - 5, quiet)
+    assert rig.monitor_at(rig.candles[E].c - 80)                        # a price the candle series never shows
+    rig.run(after, after)
+    by, counts, events = judged(rig)
+    assert "NOT reached" in [e for e in events if e["source"] == "exit monitor"][0]["detail"]
+    assert set(counts) == {"MATCH"}                                     # reported, not turned into a new pass or fail rule
+
+
+def test_risk_rejection_is_reported_apart_and_keeps_the_match(tmp_path):
+    rig = Rig(tmp_path, Rows(), kill_switch=True)
+    rig.run(E - 5, E)
+    by, counts, events = judged(rig)
+    assert set(counts) == {"MATCH"}
+    assert of(events, E, "RISK") and not of(events, E, "STRATEGY") and not of(events, E, "EXECUTION")
+
+
+def test_exchange_rejection_is_reported_as_execution_and_keeps_the_match(tmp_path):
+    rig = Rig(tmp_path, Rows(), sim=SimConfig(reject_rate=1.0, bar_seconds=14400))
+    rig.run(E - 5, E)
+    by, counts, events = judged(rig)
+    assert set(counts) == {"MATCH"}
+    assert of(events, E, "EXECUTION") and not of(events, E, "STRATEGY") and not of(events, E, "RISK")
+
+
+def test_each_rejected_exit_order_is_listed(tmp_path):
+    rig, ups, quiet, out, after = round_trip(tmp_path)
+    rig.run(E - 5, out - 1)
+    rig.x.sim.cfg = never_sell(rig.x.sim.cfg)
+    rig.run(out, out)
+    rig.tick_again(H)
+    by, counts, events = judged(rig)
+    assert by[out] == "MATCH"
+    assert [e for e in of(events, out, "EXECUTION") if e["source"] == "order" and "REJECTED" in e["detail"]]
+
+
+def test_an_engine_refusal_keeps_not_evaluated_and_is_execution(tmp_path):
+    rig = Rig(tmp_path, Rows(), sim=SimConfig(min_half_spread=0.02, bar_seconds=14400))
+    rig.run(E - 5, E)
+    by, counts, events = judged(rig)
+    assert by[E] == "NOT_EVALUATED" and of(events, E, "EXECUTION")
+
+
+def test_an_entry_filled_on_a_retry_after_a_refusal_is_visible(tmp_path):
+    """Same candle, same signal: refused at the close (kill switch), filled an hour later. The backtest decides once, at the close."""
+    rig = Rig(tmp_path, Rows(), kill_switch=True)
+    rig.run(E - 5, E)
+    rig.kill = False
+    rig.tick_again(H)
+    assert rig.rows_of("SELECT side, state FROM orders") == [("BUY", "FILLED")]
+    by, counts, events = judged(rig)
+    assert by[E] == "MATCH"                                             # status unchanged: whether it should be is the reviewer's call
+    assert any("after an earlier refusal" in e["detail"] for e in of(events, E, "EXECUTION"))
+    assert of(events, E, "RISK")
+
+
+def test_re_entry_after_a_stop_is_strategy_divergence(tmp_path):
+    r = Rows()
+    up = r.up(1)[0]
+    rig = Rig(tmp_path, r)
+    rig.run(E - 5, up)
+    assert rig.monitor_at(rig.candles[E].c - 80)
+    rig.tick_again(H + dt.timedelta(minutes=45))
+    by, counts, events = judged(rig)
+    assert by[up] == "MISMATCH" and of(events, up, "STRATEGY")
+
+
+def test_a_stop_on_the_entry_candle_does_not_buy_twice(tmp_path):
+    rig = Rig(tmp_path, Rows())
+    rig.run(E - 5, E)
+    assert rig.monitor_at(rig.candles[E].c - 80)
+    rig.tick_again(H + dt.timedelta(minutes=45))
+    assert [s for s, in rig.rows_of("SELECT side FROM orders ORDER BY id")] == ["BUY", "SELL"]
+    by, counts, events = judged(rig)
+    assert by[E] == "MATCH" and any(e["outcome"] == "DUPLICATE" for e in of(events, E, "EXECUTION"))
+
+
+def test_an_order_without_a_decision_line_is_not_a_pass(tmp_path):
+    rig, ups, quiet, out, after = round_trip(tmp_path)
+    rig.run(E - 5, after[-1])
+    with open(rig.log_path) as f:
+        lines = f.readlines()
+    with open(rig.log_path, "w") as f:
+        f.write("".join(x for x in lines if not (f"bar {rig.candles[out].t.isoformat()}: EXECUTED" in x)))
+    by, counts, events = judged(rig)
+    assert by[out] == "INDETERMINATE" and of(events, out, "RECORDS")
+
+
+def test_a_closed_position_without_a_closing_order_is_not_a_pass(tmp_path):
+    rig, ups, quiet, out, after = round_trip(tmp_path)
+    rig.run(E - 5, after[-1])
+    rig.sql("DELETE FROM position_events WHERE order_id IN (SELECT id FROM orders WHERE side='SELL')")
+    by, counts, events = judged(rig)
+    assert counts.get("INDETERMINATE", 0) >= 1
+
+
+# ------------------------------------------------------------------------------------------- coverage of a requested interval
+SINCE = dt.datetime(2026, 12, 23, 8, tzinfo=UTC)
+UNTIL = dt.datetime(2027, 1, 22, 4, tzinfo=UTC)
+AFTER_WINDOW = dt.datetime(2027, 1, 22, 9, tzinfo=UTC)
+
+
+def test_the_qualification_set_is_180_distinct_consecutive_candles():
+    bars = V.expected_candles(*V.qualification_interval())
+    assert len(bars) == len(set(bars)) == 180
+    assert (bars[0], bars[-1]) == (SINCE, UNTIL)
+    assert all(b - a == H4 for a, b in zip(bars, bars[1:]))
+
+
+def test_the_window_in_the_script_is_the_window_in_the_record():
+    with open(os.path.join(os.path.dirname(V.__file__), "..", "docs", "PAPER_QUALIFICATION_BASELINE_2026-12-23.md"), encoding="utf-8") as f:
+        record = f.read()
+    for stamp in V.QUALIFICATION_WINDOW:
+        assert stamp in record
+
+
+def window_cli(tmp_path, log_lines, *extra, now=AFTER_WINDOW):
+    """Flat candles around the window, an empty books database, and whatever log lines are given."""
+    start = SINCE - 1300 * H4
+    rows = [[int((start + i * H4).timestamp() * 1000), str(2000 - i * 0.05), str(2005 - i * 0.05), str(1995 - i * 0.05), str(2000 - i * 0.05), "1"]
+            for i in range(1300 + 181)]                                 # a slow downtrend: flat, and well clear of both thresholds
+    (tmp_path / "candles.json").write_text(json.dumps(rows))
+    Database(str(tmp_path / "books.db"))
+    Database.close_all_idle()
+    if log_lines is not None:
+        (tmp_path / "engine-w.log").write_text("".join(log_lines))
+    return V.main(["--logs", str(tmp_path), "--bot", BOT, "--db", str(tmp_path / "books.db"), "--candles-json",
+                   str(tmp_path / "candles.json"), "--log-utc-offset", "0", *extra], now=now)
+
+
+def flat_line(bar):
+    at = (bar + H4 + dt.timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S,000")
+    return f"{at} INFO dewako.bots: bot {BOT} bar {bar.isoformat()}: NO_SIGNAL (no setup)\n"
+
+
+@pytest.mark.parametrize("logs", [
+    None,                                                                # no log file at all
+    ["2027-01-01 00:00:00,000 INFO dewako.workers: started\n"],          # a log without any decision
+    [flat_line(SINCE - 5 * H4), flat_line(UNTIL + H4)],                  # decisions only outside the interval
+])
+def test_an_interval_without_logged_candles_reports_all_of_them(tmp_path, capsys, logs):
+    assert window_cli(tmp_path, logs, "--qualification") == 2
+    text = capsys.readouterr().out
+    assert "expected 180 distinct candles" in text and "MISSED 180" in text and "nothing verified" in text
+    assert text.count(" MISSED ") >= 180 and "matches the backtest" not in text
+
+
+def test_a_complete_window_says_so(tmp_path, capsys):
+    bars = V.expected_candles(*V.qualification_interval())
+    assert window_cli(tmp_path, [flat_line(b) for b in bars], "--qualification") == 0
+    text = capsys.readouterr().out
+    assert "expected 180 distinct candles" in text and "with a decision line 180" in text and "coverage COMPLETE" in text
+    assert "MATCH 180" in text
+
+
+def test_one_hole_makes_coverage_incomplete_without_changing_the_exit_code(tmp_path, capsys):
+    bars = V.expected_candles(*V.qualification_interval())
+    assert window_cli(tmp_path, [flat_line(b) for b in bars if b != bars[90]], "--qualification") == 0
+    text = capsys.readouterr().out
+    assert "coverage INCOMPLETE" in text and "MISSED 1" in text and "every evaluated candle matches" not in text
+
+
+def test_an_interim_run_counts_what_has_not_closed(tmp_path, capsys):
+    bars = V.expected_candles(*V.qualification_interval())
+    assert window_cli(tmp_path, [flat_line(b) for b in bars[:6]], "--qualification", now=bars[5] + H4 + H) == 0
+    text = capsys.readouterr().out
+    assert "not yet closed 174" in text and "coverage INCOMPLETE" in text
+
+
+def test_a_wrong_expected_count_stops_the_run(tmp_path, capsys):
+    assert window_cli(tmp_path, [], "--since", "2026-12-23T08:00", "--until", "2027-01-22T00:00", "--expect", "180") == 2
+    assert "179 distinct candles, not 180" in capsys.readouterr().out
+
+
+def test_refetched_history_with_a_hole_is_indeterminate(tmp_path):
+    rig, ups, quiet, out, after = round_trip(tmp_path)
+    rig.run(E - 5, E - 1)
+    rig.db.close_all_idle()
+    candles = [c for i, c in enumerate(rig.candles) if i != E - 100]
+    rows, counts = V.verify(V.parse_logs([rig.log_path], BOT), candles, "ETH/USDT", books=V.load_books(rig.db_path, BOT), log_utc_offset=0)
+    assert set(counts) == {"INDETERMINATE"}
+
+
+def test_duplicate_refetched_candles_stop_the_run(tmp_path, capsys):
+    rig, ups, quiet, out, after = round_trip(tmp_path)
+    rig.run(E - 5, E)
+    rig.rows = rig.rows + [rig.rows[-1]]
+    assert cli(tmp_path, rig, "--db", rig.db_path) == 2
+    assert "duplicate candles" in capsys.readouterr().out
+
+
+def test_laptop_style_local_log_times_without_an_offset_argument(tmp_path, capsys):
+    """The laptop writes local time and -Action verify passes no offset."""
+    import time
+    rig, ups, quiet, out, after = round_trip(tmp_path, clock_of_log=time.localtime)
+    rig.run(E - 5, after[-1])
+    (tmp_path / "candles.json").write_text(json.dumps(rig.rows))
+    rig.db.close_all_idle()
+    assert V.main(["--logs", str(tmp_path), "--bot", BOT, "--candles-json", str(tmp_path / "candles.json"), "--db", rig.db_path]) == 0
+
+
+def test_an_order_behind_only_a_blocked_line_is_not_merely_not_evaluated(tmp_path):
+    """NOT_EVALUATED can pass when explained; a filled order with no line saying so must not take that route."""
+    rig = Rig(tmp_path, Rows())
+    rig.run(E - 5, E)
+    bar = rig.candles[E].t.isoformat()
+    with open(rig.log_path) as f:
+        lines = [x for x in f if f"bar {bar}:" not in x]
+    stamp = (rig.candles[E].t + H4 + dt.timedelta(seconds=40)).strftime("%Y-%m-%d %H:%M:%S,000")
+    lines.append(f"{stamp} WARNING dewako.bots: bot {BOT} bar {bar}: BLOCKED (market data could not be validated)\n")
+    with open(rig.log_path, "w") as f:
+        f.writelines(lines)
+    by, counts, events = judged(rig)
+    assert by[E] == "INDETERMINATE" and any("no log line shows that decision" in e["detail"] for e in of(events, E, "RECORDS"))
+
+
+def test_a_position_closed_with_no_exit_order_at_all_is_not_a_pass(tmp_path):
+    r = Rows()
+    quiet = r.flat(1, r.close - 10)[0]
+    after = r.flat(2, r.close - 20)
+    rig = Rig(tmp_path, r)
+    rig.run(E - 5, quiet)
+    assert rig.monitor_at(rig.candles[E].c - 80)
+    rig.run(after[0], after[-1])
+    sell = "(SELECT id FROM orders WHERE side='SELL')"
+    rig.sql(f"DELETE FROM trades WHERE order_id IN {sell}", f"DELETE FROM position_events WHERE order_id IN {sell}",
+            f"DELETE FROM order_events WHERE order_id IN {sell}", "DELETE FROM signals WHERE side='SELL'",
+            "DELETE FROM execution_intents WHERE intent='EXIT'", "DELETE FROM orders WHERE side='SELL'")
+    by, counts, events = judged(rig)
+    assert counts.get("INDETERMINATE", 0) >= 1 and "MISMATCH" not in counts
+
+
+@pytest.mark.parametrize("below_pct, buys", [(0.9, 2), (1.1, 1)])
+def test_re_entry_under_the_laptops_price_limit(tmp_path, below_pct, buys):
+    """DEWAKO_MAX_PRICE_DEVIATION_PCT is 1.0 on the paper laptop: a second buy needs the price back within 1% of the candle close.
+    The attempt is reported either way."""
+    r = Rows()
+    up = r.up(1)[0]
+    rig = Rig(tmp_path, r)
+    rig.x.engine.quote_guard = QuoteGuardConfig(max_spread_pct=0.5, max_price_deviation_pct=1.0, max_quote_age_seconds=120.0,
+                                                clock_skew_tolerance_seconds=2.0)
+    rig.run(E - 5, up)
+    assert rig.monitor_at(rig.candles[E].c - 80)
+    rig.tick_again(H + dt.timedelta(minutes=45), price=rig.candles[up].c * (1 - below_pct / 100))
+    assert rig.rows_of("SELECT COUNT(*) FROM orders WHERE side='BUY'")[0][0] == buys
+    by, counts, events = judged(rig)
+    assert by[up] == "MISMATCH" and of(events, up, "STRATEGY")
+    assert bool(of(events, up, "EXECUTION")) is (buys == 1)

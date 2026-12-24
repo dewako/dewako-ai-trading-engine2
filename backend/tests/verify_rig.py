@@ -128,10 +128,10 @@ class Rig:
             self._market(price)
             return asyncio.run(self.x.monitor.run_once()).exits
 
-    def tick_again(self, after):
+    def tick_again(self, after, price=None):
         with self._time():
             self.clock.set(self.candles[self.j].t + H4 + after)
-            self._market(self.candles[self.j].c)
+            self._market(self.candles[self.j].c if price is None else price)
             asyncio.run(self._tick(2))
 
     def run(self, first, last):
