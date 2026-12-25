@@ -23,6 +23,13 @@ All records are additive, append-only (enforced by database triggers on SQLite a
 Every record above is written by the process being judged. For independent stop and quote evidence, a separate recorder would have to
 poll the same public feed into its own file. It would see its own samples, not the bot's, so it can corroborate and cannot clear.
 
+## Windows event records (separate, future)
+Shutdown and boot events might show that the machine was off. They are not read by any tool and are not part of any verdict. Before
+use they need independent validation: which event ids appear after a clean shutdown, a power cut, a crash, sleep and hibernate on this
+laptop; how clock changes affect their times; how long the log is kept; and how a missing event is told apart from no event. Exporting
+them would touch the laptop and needs the owner's approval. A run id and process creation time in `runs.log` would also fix the pid
+reuse limit (DOWNTIME_EVIDENCE_CLASSES.md).
+
 ## Before any deployment
 Failing tests first on both databases; crash and restart tests; a measured size estimate on a test run (the heartbeat alone is 180 rows
 per bot in 30 days); a secret scan of stored fields; owner approval; start of a new qualification run.

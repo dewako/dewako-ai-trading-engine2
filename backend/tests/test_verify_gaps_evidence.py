@@ -1,11 +1,11 @@
 """What the gap checker's evidence proves, set beside what it says today. No acceptance policy is changed or approved here.
 
-CONFIRMED      the runner recorded its exit and its own next start, over 255 minutes apart inside the window, records in order, nothing
+CONFIRMED_RUNNER  the runner recorded its exit and its own next start, over 255 minutes apart inside the window, records in order, nothing
                logged between, no other process left open. It proves that the RECORDED runner was down, not that no engine ran anywhere.
 SUSPECTED      silence plus records that are incomplete. An outage over 255 minutes is possible and is not shown.
 CONTRADICTORY  records that disagree with each other or with the engine log.
 
-The classes are a proposal (docs/DOWNTIME_EVIDENCE_CLASSES.md). Where TODAY is FAILED for a class other than CONFIRMED, that is the
+The classes are a proposal (docs/DOWNTIME_EVIDENCE_CLASSES.md). Where TODAY is FAILED for a class other than CONFIRMED_RUNNER, that is the
 behaviour awaiting the owner's decision, recorded here so that a change to it is visible. Synthetic records only."""
 import pytest
 
@@ -26,9 +26,9 @@ def lines(*minutes):
 
 # name: (class, runs.log, engine log lines, window end, TODAY, why this class)
 CASES = {
-    "paired_exit_and_start": ("CONFIRMED", [st(0, 1), ex(1, 1), st(401)], lines(0, 401, 640), 700, "FAILED",
+    "paired_exit_and_start": ("CONFIRMED_RUNNER", [st(0, 1), ex(1, 1), st(401)], lines(0, 401, 640), 700, "FAILED",
                               "both ends of the stop are recorded"),
-    "paired_spanning_window_start": ("CONFIRMED", [st(-900, 1), ex(-200, 1), st(300)], lines(-210, 301, 541), 600, "FAILED",
+    "paired_spanning_window_start": ("CONFIRMED_RUNNER", [st(-900, 1), ex(-200, 1), st(300)], lines(-210, 301, 541), 600, "FAILED",
                                      "300 recorded minutes inside"),
 
     "exit_then_silence": ("SUSPECTED", [ex(2)], lines(-10, 1), 600, "FAILED",
@@ -69,14 +69,14 @@ def test_what_the_checker_says_today(tmp_path, capsys, name):
     assert result(out) == CASES[name][4], out
 
 
-@pytest.mark.parametrize("name", [n for n, c in CASES.items() if c[0] == "CONFIRMED"])
+@pytest.mark.parametrize("name", [n for n, c in CASES.items() if c[0] == "CONFIRMED_RUNNER"])
 def test_proven_failure_is_reported_as_failure(tmp_path, capsys, name):
     """Any new policy must keep these."""
     rc, out = run_case(tmp_path, capsys, name)
     assert rc == 1 and result(out) == "FAILED", out
 
 
-@pytest.mark.parametrize("name", [n for n, c in CASES.items() if c[0] != "CONFIRMED"])
+@pytest.mark.parametrize("name", [n for n, c in CASES.items() if c[0] != "CONFIRMED_RUNNER"])
 def test_insufficient_evidence_never_passes(tmp_path, capsys, name):
     """Holds today and must hold under any new policy: never VERIFIED, never PENDING, never exit 0."""
     rc, out = run_case(tmp_path, capsys, name)
