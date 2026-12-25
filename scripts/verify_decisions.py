@@ -29,6 +29,9 @@ whether routine or with findings; the FINDINGS and EXIT lines say which). This s
 usage (on the laptop, from the repo folder):
   ..\\.venv\\Scripts\\python.exe scripts\\verify_decisions.py --logs "$HOME\\Documents\\DEWAKO-AI\\paper-state\\logs"
   --explanations FILE   JSON {"candle open time": "reason"} for MISSED / NOT_EVALUATED candles; shown, never changes a status
+  --policy downtime-v3 --window-start T --window-end T
+                        for a window that started after that policy's approval: every candle closing inside it needs a decision line,
+                        explained or not (docs/DOWNTIME_EVIDENCE_CLASSES.md). Refused for the 23 December window.
   options: --db FILE  --bot dewako-eth-paper  --since 2026-12-23T08:00  --until 2027-01-22T04:00  --log-utc-offset 4
            --qualification (the approved window: exactly 180 candles)  --expect N
            --candles-json FILE (offline, for tests)  --verbose (every row, not only problems)
@@ -809,6 +812,9 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
     ap.add_argument("--candles-json", help="Binance kline rows in a JSON file instead of fetching (offline use, tests)")
     ap.add_argument("--explanations", help="JSON file of candle open time -> reason, for MISSED / NOT_EVALUATED candles")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--policy", choices=["downtime-v3"], help="candle coverage rule for a future window; needs --window-start/--window-end")
+    ap.add_argument("--window-start", help="with --policy: the instant the window starts")
+    ap.add_argument("--window-end", help="with --policy: the instant the window ends")
     a = ap.parse_args(argv)
     now = now or dt.datetime.now(dt.timezone.utc)
     try:                                                # exit 1 means MISMATCH, so unusable input must end here with 2
@@ -817,6 +823,25 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
     except ValueError as e:
         print(f"nothing verified: a window bound cannot be read: {e}")
         return 2
+    if a.policy or a.window_start or a.window_end:
+        import gap_policy                               # here, not at the top: gap_policy imports this module
+        if not (a.policy and a.window_start and a.window_end) or since or until or a.qualification:
+            print("nothing verified: --policy takes --window-start and --window-end, and no other choice of interval")
+            return 2
+        try:
+            start, end = _utc(a.window_start), _utc(a.window_end)
+        except ValueError as e:
+            print(f"nothing verified: a window bound cannot be read: {e}")
+            return 2
+        if gap_policy.refusal(start):
+            print(f"nothing verified: {gap_policy.refusal(start)}")
+            return 2
+        step = int(H4.total_seconds())
+        first_close, last_close = (int(start.timestamp()) // step + 1) * step, int(end.timestamp()) // step * step
+        if last_close < first_close:
+            print("nothing verified: no candle closes inside the window")
+            return 2
+        since, until = (dt.datetime.fromtimestamp(t, dt.timezone.utc) - H4 for t in (first_close, last_close))
     if since and until and until < since:
         print(f"nothing verified: the interval ends before it starts ({since.isoformat()} to {until.isoformat()})")
         return 2
@@ -874,6 +899,9 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
         print(f"interval: expected {len(wanted)} distinct candles, {wanted[0]:%Y-%m-%d %H:%M} to {wanted[-1]:%Y-%m-%d %H:%M} UTC (open times)")
         print(f"coverage {'COMPLETE' if complete else 'INCOMPLETE'}: reported {len({r[0] for r in out})}, with a decision line {with_line}, "
               f"MISSED {missed}, not yet closed {len(pending)}")
+        if a.policy:
+            print(f"CANDLE COVERAGE RULE ({a.policy}): {'MET' if complete else 'NOT MET'} - with a decision line {with_line} of "
+                  f"{len(wanted)}, MISSED {missed}, not yet closed {len(pending)}. An explanation does not count")
     else:
         complete, with_line = True, len(out)
     if out:
@@ -910,6 +938,10 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
     by_t = {c.t: c for c in candles}
     per_candle = {r[0]: candle_outcomes(r, items, by_t.get(r[0]), a.symbol, books, r[0] in explanations, logged.get(r[0]))
                   for r in out}
+    if a.policy:                                        # a MISSED candle fails the coverage rule whether or not it is explained
+        for r in out:
+            if r[1] == "MISSED":
+                per_candle[r[0]]["qualification"] = "BLOCKED"
 
     def listing(title, lines):
         print(title)

@@ -16,6 +16,9 @@ of execution: a refused entry is a decision and not a trade.
 
 Exit code: 0 VERIFIED, 1 FAILED, 3 INDETERMINATE or PENDING, 2 nothing verified.
 
+--policy downtime-v3 applies the approved policy for FUTURE windows instead (scripts/gap_policy.py); it is refused for the window that
+started on 23 December 2026. Without it the rule above is unchanged.
+
 The window options are instants. verify_decisions.py's --since/--until are candle open times, which is why the names differ.
 
 usage: verify_gaps.py --logs DIR --qualification          (the approved window)
@@ -31,6 +34,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gap_policy  # noqa: E402
 import verify_decisions as V  # noqa: E402  (log line format and the approved window only)
 
 LIMIT = dt.timedelta(minutes=255)           # the approved figure; deliberately not an option
@@ -114,6 +118,7 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
     ap.add_argument("--window-end")
     ap.add_argument("--qualification", action="store_true")
     ap.add_argument("--log-utc-offset", type=float)
+    ap.add_argument("--policy", choices=[gap_policy.NAME], help="for a window that started after that policy's approval")
     a = ap.parse_args(argv)
     bounds = (a.window_start, a.window_end)
     if a.qualification == any(bounds) or (not a.qualification and not all(bounds)):
@@ -128,12 +133,17 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
         print(f"nothing verified: --log-utc-offset {a.log_utc_offset:g} is not an offset in hours")
         return 2
     now = now or dt.datetime.now(UTC)
+    if a.policy and gap_policy.refusal(since):
+        print(f"nothing verified: {gap_policy.refusal(since)}")
+        return 2
     if until <= since:
         print(f"nothing verified: the window does not end after it starts ({since.isoformat()} to {until.isoformat()})")
         return 2
     if now <= since:
         print(f"nothing verified: the window has not started (it starts {since.isoformat()})")
         return 2
+    if a.policy:
+        return gap_policy.judge(a.logs, a.bot, since, until, a.log_utc_offset, now)
     end = min(until, now)
     lines, backwards, bad_lines = read_logs(a.logs, a.bot, a.log_utc_offset)
     inside = [x for x in lines if since <= x[0] <= end]
