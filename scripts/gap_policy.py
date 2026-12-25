@@ -196,7 +196,8 @@ def _blockers(runs, unmatched, files, record_faults, line_faults, offset, since,
     return out
 
 
-def judge(folder: str, bot: str, since: dt.datetime, until: dt.datetime, offset: float | None, now: dt.datetime) -> int:
+def judge(folder: str, bot: str, since: dt.datetime, until: dt.datetime, offset: float | None, now: dt.datetime,
+          report: dict | None = None) -> int:
     """Print the report for one window. 0: VERIFIED and no interruption recorded; 3 otherwise; 2: nothing verified. Never 1."""
     end = min(until, now)
     records, record_faults = _records(folder, offset)
@@ -234,7 +235,10 @@ def judge(folder: str, bot: str, since: dt.datetime, until: dt.datetime, offset:
         result, why = "PENDING", "the window has not ended"
     else:
         result, why = "VERIFIED", "no interval over 255 minutes between decision lines by their written timestamps"
+    if report is not None:
+        report.update(result=result, interruptions=len(interrupted))
     print(f"RESULT: {result} ({why}). This is one criterion only and grants no qualification.")
+    print("THE GAP RULE ALONE IS NOT A QUALIFICATION RESULT, whatever the exit code. Use verify_qualification.py --baseline FILE.")
     print("NOT SHOWN by this result: it is not proof of continuous uptime; engine-wide availability is not measured; candle coverage is a "
           f"separate mandatory requirement (verify_decisions.py --policy {NAME} over the same window).")
     return 0 if result == "VERIFIED" and not interrupted else 3

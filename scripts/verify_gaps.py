@@ -110,7 +110,7 @@ def _minutes(d: dt.timedelta) -> str:
     return f"{d.total_seconds() / 60:g} min"
 
 
-def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
+def main(argv: list[str] | None = None, now: dt.datetime | None = None, report: dict | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--logs", required=True)
     ap.add_argument("--bot", default="dewako-eth-paper")
@@ -143,7 +143,10 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
         print(f"nothing verified: the window has not started (it starts {since.isoformat()})")
         return 2
     if a.policy:
-        return gap_policy.judge(a.logs, a.bot, since, until, a.log_utc_offset, now)
+        return gap_policy.judge(a.logs, a.bot, since, until, a.log_utc_offset, now, report)
+    if not gap_policy.refusal(since):               # a window the policy covers, judged by the old rule: say so
+        print(f"THIS IS THE OLD RULE and NOT A QUALIFICATION RESULT for a window that started after policy {gap_policy.NAME} was "
+              "approved. Use verify_qualification.py --baseline FILE.")
     end = min(until, now)
     lines, backwards, bad_lines = read_logs(a.logs, a.bot, a.log_utc_offset)
     inside = [x for x in lines if since <= x[0] <= end]

@@ -796,7 +796,7 @@ def load_explanations(path: str) -> dict[dt.datetime, str]:
     return {_utc(k): v.strip() for k, v in data.items()}
 
 
-def main(argv=None, now: dt.datetime | None = None) -> int:
+def main(argv=None, now: dt.datetime | None = None, report: dict | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--logs", default=os.path.join(os.path.expanduser("~"), "Documents", "DEWAKO-AI", "paper-state", "logs"))
     ap.add_argument("--bot", default="dewako-eth-paper")
@@ -902,6 +902,8 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
         if a.policy:
             print(f"CANDLE COVERAGE RULE ({a.policy}): {'MET' if complete else 'NOT MET'} - with a decision line {with_line} of "
                   f"{len(wanted)}, MISSED {missed}, not yet closed {len(pending)}. An explanation does not count")
+            print("CANDLE COVERAGE ALONE IS NOT A QUALIFICATION RESULT. Use verify_qualification.py --baseline FILE.")
+            coverage_met = complete
     else:
         complete, with_line = True, len(out)
     if out:
@@ -986,6 +988,8 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
 
     blocked = {bar for bar, o in per_candle.items() if o["qualification"] == "BLOCKED"} | {i["bar"] for i in items}
     findings = len(blocked) or (1 if books.problems else 0)
+    if report is not None and a.policy:
+        report.update(coverage_met=coverage_met, findings=findings, mismatch=bad)
     awaiting = sum(1 for o in per_candle.values() if o["qualification"] == "EXPLANATION AWAITS THE OWNER")
     print("RESULT: " + ("MISMATCH - the live bot did not decide what the backtest decides; send this output" if bad else
                         "INDETERMINATE - some candles cannot be judged from the records; this is not a pass" if unsure else
