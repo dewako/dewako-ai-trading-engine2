@@ -127,8 +127,6 @@ Lines are decisions unless marked; `?` is an unreadable time. "Stop" is confirme
 | H6 | old log file that no start record names: cannot be bounded | S1@-100→A, X1@1, S2@401→B | Z(-900): -890; A(-100): 0; B(401): 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
 | B3 | contradiction closed before the window | S1@-900→A, X1@-500, S2@-10→B | A(-900): -400; B(-10): 1,241,481 | 500 | VERIFIED | - | 0 | 0 | VERIFIED / 0 |
 | H7 | old exit dated before its own start: impact cannot be bounded | S9@-400→Z, X9@-410, S1@-100→A, X1@1, S2@401→B | Z(-400): -; A(-100): 0; B(401): 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| B4 | run recorded as exited logs inside the window | S1@-900→A, X1@-500 | A(-900): -400,1,241,481 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
-| B5 | lines in the window from a file no start record names | S1@-900→A, X1@-500 | A(-900): -; Z(-450): 1,241,481 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
 
 ### Ambiguous corruption
 | # | Case | runs.log, in file order | log files(created): bot lines | End | RESULT | Stop | Int. | Exit | Today |
@@ -162,6 +160,8 @@ Lines are decisions unless marked; `?` is an unreadable time. "Stop" is confirme
 ### Insufficient or contradictory
 | # | Case | runs.log, in file order | log files(created): bot lines | End | RESULT | Stop | Int. | Exit | Today |
 |---|---|---|---|---|---|---|---|---|---|
+| B4 | run recorded as exited logs inside the window | S1@-900→A, X1@-500 | A(-900): -400,1,241,481 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
+| B5 | lines in the window from a file no start record names | S1@-900→A, X1@-500 | A(-900): -; Z(-450): 1,241,481 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
 | S1 | exit then silence | S1@0→A, X1@2 | A(0): 0,1 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
 | S2 | exit, silence, a line, no start record | S1@0→A, X1@2 | A(0): 1; Z(402): 402,640 | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
 | S3 | start without exit | S1@0→A, S2@499→B | A(0): 0; B(499): 500 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
