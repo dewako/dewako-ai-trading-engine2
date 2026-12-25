@@ -1,176 +1,196 @@
-# Qualification provenance and runtime binding: design and failure matrix
+# Qualification provenance, runtime reporting and integrity: proposed architecture
 
-**For review. Not implemented, and not to be implemented without approval.** `scripts/verify_qualification.py` still follows an earlier
-version and cannot pass any window. Nothing here applies to the window that started on 23 December 2026, whose rules are unchanged.
+**For review. Nothing here is implemented or may be implemented without approval.** The window of 23 December 2026 to 22 January 2027
+keeps its original rules; nothing here applies to it.
 
-## 0. The consequence to read first
-**Under this design no window can be automatically QUALIFIED.** Qualification needs VERIFIED integrity, exit 0 is prohibited without it,
-and nothing available today can establish it. Runtime identity is also UNKNOWN until the engine is changed to report it (section 6).
+## 0. Read first
+- **No window can qualify until everything in sections 4 to 6 is built, set up and proven by a rehearsal.** Today runtime identity is
+  UNKNOWN and integrity NOT VERIFIED.
+- The plan needs changes to how the laptop is used: separate Windows accounts, and no agent able to control its desktop.
+- **Matching fingerprints never make integrity VERIFIED.** They answer a different question (section 3).
+- Nothing may be merged to `main` that changes engine code before 22 January 2027 11:46:08 UTC: the laptop's `setup` pulls `main`.
 
-## 1. Decisions applied
-| # | Decision | Where |
+## 1. Threat model
+**Protected against:** AI agents and automation (cloud sessions, browser and desktop control, scripts, scheduled jobs), and accidents
+(mistaken commands, edits, updates, restarts, disk or software failure, engine or reporting bugs where an independent check exists).
+
+**Not protected against: a malicious administrator** of the laptop, of the GitHub repositories or of the recorder; malware running with
+those rights; GitHub or the operating system lying.
+
+An agent is in scope only if it holds no administrator right, no owner credential and no write access to the protected items. Where that
+is not true, the agent is effectively an administrator and nothing below holds.
+
+## 2. Identities
+| Identity | May | May not |
 |---|---|---|
-| 1 | Separate agent identity, credentials isolated from the owner | 3 |
-| 2 | First approved merge wins | 5 |
-| 3 | No withdrawal or release of reserved dates | 5 |
-| 4 | Overlap scope: environment and symbol | 5 |
-| 5 | No exit 0 while integrity is NOT VERIFIED | 2 |
+| Owner, GitHub `dewako` (46656879), a person | approve baselines, administer | be reachable by any agent: token, key, app authorisation or signed-in browser |
+| Agent, its own GitHub account or app | push branches, open pull requests | administer; merge a baseline (the gate rejects its id) |
+| Recorder, its own GitHub identity | append to the evidence repository only | touch the code repository |
+| Windows: owner's daily account (standard user) | use the computer, stop the engine by elevating | write the release, state or recorder folders |
+| Windows: engine account | run the engine, write engine state | write the release or recorder folders |
+| Windows: recorder service | read everything; write the recorder store | be driven by agent or engine |
 
-## 2. Separate statements
-| Line | Values | Question |
+No agent tool controls the laptop's desktop. An agent acting in the owner's session has whatever that session has.
+
+## 3. Five statements, never merged
+| Statement | Values | Question |
 |---|---|---|
-| `PROVENANCE` | ESTABLISHED, NOT ESTABLISHED | Did the owner account approve this baseline before the start? |
-| `EVIDENCE RESULTS` | MET, NOT MET, PENDING | What do the records, as they are now, show? |
-| `RUNTIME IDENTITY` | MATCHED, CHANGED, UNKNOWN | Did the engine that ran match the baseline? |
-| `EVIDENCE INTEGRITY` | VERIFIED, NOT VERIFIED | Can the records be trusted? Always NOT VERIFIED today |
-| `OVERALL QUALIFICATION` | QUALIFIED, NOT QUALIFIED, BLOCKED, PENDING | |
+| `PROVENANCE` | ESTABLISHED / NOT ESTABLISHED | Did the owner account approve the baseline before the start? |
+| `EVIDENCE RESULTS` | MET / NOT MET / PENDING | What do the records show? |
+| `RUNTIME IDENTITY` | MATCHED / CHANGED / UNKNOWN | Was what ran the same as what was intended? |
+| `EVIDENCE INTEGRITY` | VERIFIED / NOT VERIFIED | Could an agent or accident have altered the records unnoticed? |
+| `QUALIFICATION GATE` | CONDITIONS MET / NOT QUALIFIED / BLOCKED / PENDING | |
 
-- **QUALIFIED:** ESTABLISHED, MET, MATCHED and VERIFIED, all four. Unreachable today.
-- **NOT QUALIFIED:** a definite failure (results NOT MET after the window ended, or runtime CHANGED).
-- **BLOCKED:** no definite failure, but something is not established. No owner waiver turns this into QUALIFIED.
-- **PENDING:** the window has not ended and nothing has definitely failed.
+- Exit 0 only for CONDITIONS MET: ESTABLISHED, MET, MATCHED **and** VERIFIED. 1 NOT QUALIFIED (CHANGED, or results NOT MET after the
+  end); 2 nothing verified; 3 BLOCKED or PENDING; 4 rehearsal.
+- **CONDITIONS MET is not overall qualification.** The acceptance report decides that. It records only what approved policy already
+  gives the owner (interruption acceptance, explanation of NOT_EVALUATED candles; these leave the gate at 3) and cannot override CHANGED,
+  NOT VERIFIED, NOT ESTABLISHED or a failed result.
+- The gap tool keeps exit 0 for its own narrow checks. The gate reads its structured result, never its exit code as a verdict.
 
-Exit codes: 1 NOT QUALIFIED; 2 nothing verified; 3 BLOCKED or PENDING; 4 offline rehearsal. There is no 0.
+## 4. Provenance and reservation (as decided earlier)
+Public baseline `docs/baselines/<start>-<environment>-<symbol>.md`: policy and commit, scope, 30-day window, bot and creation time, log
+offset, hash of a private binding file (salt, paths), and the intended identity of section 5.1.
+- Approved: merged into `main` by the owner id strictly before the start, on GitHub's clock; history of `main` unbroken from creation,
+  no force push; same file at the merge, at the start and locally.
+- Scope: environment and symbol. First approved merge wins. Nothing releases dates. The 23 December window reserves PAPER ETH/USDT
+  until 22 January 2027 11:46:08 UTC.
 
-## 3. Identities and credential isolation
-Today this is **not** met: the cloud agent session that wrote this authenticates to GitHub as the owner, `dewako` (id 46656879).
+## 5. Runtime reporting and binding
 
-| Identity | Holds | Must not hold |
-|---|---|---|
-| Owner (`dewako`, 46656879) | interactive sign-in with two-factor, used by a person | any token, key or app authorisation reachable by automation |
-| Agent (a new account or app installation, its own id) | what it needs to push branches and open pull requests | administrator rights; any owner credential |
-
-Isolation is required in every place an agent can act:
-- cloud sessions and their GitHub connection;
-- **browsers an agent can drive** (browser extension, built-in browser, computer use): a signed-in owner profile there can click Merge;
-- the laptop: stored git and `gh` credentials, and SSH keys, under any Windows account an agent or the engine uses;
-- CI, and third-party integrations authorised by the owner that can write to the repository.
-
-The owner therefore merges baselines from a device or profile that no agent tool reaches.
-
-The gate checks `merged_by.id == 46656879`. **It cannot check isolation.** Before the first baseline the owner records an attestation:
-each agent environment reports the agent's id, and the owner's tokens, keys and authorised apps have been reviewed. Provenance stays
-"account level": it shows which account merged, not who was at the keyboard.
-
-## 4. Baseline, private binding and approval
-`docs/baselines/<start date>-<environment>-<symbol>.md`, public:
-
-```
-Downtime-Policy: downtime-v3 @ <full commit>
-Scope: PAPER ETH/USDT
-Qualification-Window: <start> to <end>          (exactly 30 days)
-Bot: <id>
-Bot-Created: <timestamp>
-Log-UTC-Offset: <hours>
-Binding: <SHA-256 of the private binding file>
-Engine-Commit: <full commit>
-Engine-Tree: <digest of the released files>
-Launcher: <SHA-256>
-Python: <version and executable digest>
-Dependencies: <digest of an exact lock, with package hashes>
-Strategy: <id> <version> <fingerprint>
-Configuration: <digest of the canonical effective configuration>
-```
-
-The private binding file (salt, database path, log folder) stays on the computer and is never committed. A different hash is refused,
-and the gate redacts paths from everything it prints. Approval checks, all on GitHub's records:
-1. repository id 1427017442;
-2. the recorded history of `main` chains unbroken from its creation to its head, with no force push, deletion or re-creation
-   (25 December: 44 entries, no break; GitHub documents no retention period);
-3. the pull request into `main` was merged by the owner id **strictly before** the start, with no other lead time;
-4. the file has the same bytes at the merge commit, at the head of `main` as of the start, and locally.
-
-Git commit dates are not used.
-
-## 5. Reservation and overlap
-- **Scope:** environment and symbol, for any bot. Symbols are written `BASE/QUOTE` in capitals; other spellings are refused.
-- **A baseline reserves its dates** once the owner has merged it through a pull request before its own start and its scope and window can
-  be read. Every other defect (wrong binding, typo in a digest) leaves the dates reserved.
-- **First approved merge wins.** A later overlapping baseline is refused. Two overlapping ones in the same merge are both refused and
-  reserve nothing.
-- **Nothing releases a reservation:** not failure, deletion, editing or withdrawal. Versions are read from every recorded head of `main`.
-- Start included, end excluded. **The 23 December window reserves PAPER ETH/USDT until 2027-01-22T11:46:08Z.**
-- The gate lists every reservation in the scope, so that a chain of back-to-back windows cannot be reported as a single attempt.
-
-## 6. Runtime binding
-### 6.1 What exists today
-| Item | Recorded now | What it does not show |
-|---|---|---|
-| Code commit | no. The engine runs from `repo\backend` in the git working tree; `setup` updates it to `main`; a restart loads what is on disk | which code ran |
-| Executable and packages | no | interpreter or package changes |
-| Strategy | fingerprint in the database, checked at start | indicators, helpers, risk, exit and execution code |
-| Environment configuration | no. Set by the launcher, plus whatever the Windows session already defines | the values in force |
-| Risk limits | versioned rows with time and actor | edits made directly to the database |
-| Audit log | hash-chained | a chain rebuilt by whoever holds the database |
-
-### 6.2 Intended and observed
-- **Intended** = the baseline's lines. It says what should run. It is never used as evidence of what ran.
-- **Observed** = what a running process reports about itself. Needed, and none of it exists yet:
-  - at each start: a run id, commit and tree digest of the files actually loaded (all modules imported before hashing), interpreter and
-    package digests, the effective configuration taken from the running objects, the loaded strategy's fingerprint, risk-limits version;
-  - on every decision line: the run id;
-  - at least every decision: a repeat of the configuration and tree digests;
-  - the engine started from a **released copy** of one commit, outside the git working tree, that `setup` does not update.
-- **Comparison**, per field: MATCH, MISMATCH or NOT OBSERVED. NOT OBSERVED is never counted as a match.
-
-Observed identity is **self-reported**. Modified code can report the expected values, and a file digest does not prove which bytes are in
-memory. It detects accidents and careless change, not a determined administrator.
-
-### 6.3 Changes during a window
-| Change | Effect |
+### 5.1 Intended identity (in the baseline; a statement of what should run, never evidence of what ran)
+| Component | Bound as |
 |---|---|
-| Code, launcher, interpreter, packages, strategy, parameters, configuration or risk limits differ from the baseline at any time | CHANGED, so NOT QUALIFIED. Reverting does not undo it |
-| Manual enable or disable of the bot, or manual resolution or clearing of an incident | CHANGED (proposed; see section 9) |
-| Restart reporting the same identity | not a change; counted as an interruption under downtime-v3 |
-| Any run or interval without an identity record | UNKNOWN, so BLOCKED |
-| Market data falling back from one provider to another | not a change; recorded and reported |
-| The engine's own safety trips | not a change; judged in the evidence results |
+| Engine, strategy, risk, execution, safety, market data, persistence, launcher | one digest over a manifest of every file in a release built from one commit. Per-component digests are for diagnosis only: a change anywhere invalidates |
+| Strategy | id, version and class fingerprint, in addition to the file digest |
+| Parameters and configuration | digest of the canonical effective values: engine settings, quote guard, risk limits, time stop, bot row, strategy parameters. No secret values |
+| Dependencies | an exact lock with package hashes, and a digest of the installed files |
+| Interpreter | version, executable and standard library digest |
+| Operating system | build number, **recorded, not bound** |
 
-An urgent safety fix is applied at once and the window fails. Its dates stay reserved.
+### 5.2 Release
+The engine runs from a released folder, not the git working tree: built from the named commit, its own environment installed from the
+lock, read-only to every account but the administrator, not touched by `setup`. Started with a cleared environment, isolated mode, no
+bytecode writing and no import path outside the release.
 
-## 7. Failure matrix
-P provenance, R results, I runtime identity, Q overall. Integrity is NOT VERIFIED in every row. "-" means unaffected by the case.
+### 5.3 Observed identity (from the running system)
+Three sources, kept separate and compared:
 
-### Detected
-| # | Case | P | R | I | Q |
-|---|---|---|---|---|---|
-| D1 | Everything checked is in order, today's engine | ESTABLISHED | MET | UNKNOWN | BLOCKED |
-| D2 | The same, with runtime reporting built | ESTABLISHED | MET | MATCHED | BLOCKED |
-| D3 | GitHub unreachable, or history incomplete or broken | NOT | - | - | BLOCKED |
-| D4 | `main` force-pushed or re-created, at any time | NOT | - | - | BLOCKED |
-| D5 | Merged at or after the start, pushed without a pull request, or into another branch | NOT | - | - | BLOCKED |
-| D6 | Merged by the agent or any other account | NOT | - | - | BLOCKED |
-| D7 | Later overlapping baseline | NOT | - | - | BLOCKED |
-| D8 | Binding file lost or altered, or database or logs moved | NOT | - | - | BLOCKED |
-| D9 | Missed candle, mismatch or unverified gap rule | - | NOT MET | - | NOT QUALIFIED once ended |
-| D10 | Code, strategy, configuration or limits changed and reported | - | - | CHANGED | NOT QUALIFIED |
-| D11 | Changed and then reverted, both reported | - | - | CHANGED | NOT QUALIFIED |
-| D12 | A run without identity records | - | - | UNKNOWN | BLOCKED |
+| Source | Reports | Independence |
+|---|---|---|
+| Engine, at start | run id, digests of all modules (imported before hashing), interpreter, packages, effective configuration from the live objects, strategy fingerprint | self-report |
+| Engine, **at each use** | on every decision, risk check and order: run id, configuration digest and risk-limits version actually used; on each decision also the candle set digest, the last candle and the data provider | self-report |
+| Recorder | process start and exit, executable and command line, boot id, its own hash of the release and packages, folder permissions, group membership of the accounts | independent of the engine |
 
-### Not detected: the statements would be wrong
-| # | Case | What would be shown | Why it cannot be resolved with the available evidence |
+Per field: MATCH, MISMATCH or NOT OBSERVED. NOT OBSERVED is never a match. Sources that disagree make the identity CHANGED.
+
+### 5.4 Detecting restarts and changes, including reverted ones
+| What | Mechanism | A reverted change is seen by |
+|---|---|---|
+| Restart | new run id; recorder's own process events; boot id; chained heartbeat with a sequence number | the run ids and process events remain |
+| Files (code, packages, interpreter) | recorder watches the folders and reads the NTFS change journal | journal entries remain; a gap or new journal id gives UNKNOWN |
+| Stored configuration (risk limits, time stop, bot row, strategy row) | append-only history written by database triggers; recorder checks the triggers exist | both the change and the reversal are rows |
+| Values in memory | digest at each use | only if used while changed. **A change made and reverted between uses, without any of the above, is not seen** (it also affected no decision) |
+| Folder permissions, accounts | recorder samples them | only if a sample falls in between |
+| Manual actions | every state-changing request and command is recorded with actor | the record remains |
+
+**Invalidating:** any identity difference at any time, and any manual bot enable or disable or incident clearing. Also invalidating, by
+the same reasoning (please confirm): manual change of risk limits or time stop, manual order or position close, direct database repair.
+**Not invalidating:** a restart with identical identity (an interruption under downtime-v3), the engine's own safety trips, automatic
+data-provider fallback (recorded). Recorder data does not alter downtime-v3 verdicts without a policy revision.
+
+### 5.5 Safety always comes first
+- Stopping, disabling, clearing and fixing are never delayed, blocked or made conditional on the recorder, the baseline or the window.
+- **The engine never refuses to start because of an identity mismatch:** an open position must not lose its stop monitoring. It starts
+  and reports; the window is CHANGED.
+- The recorder is one-way. If it fails, trading and safety behaviour are unaffected and the window becomes UNKNOWN.
+- The owner can always elevate and deploy an urgent fix. The window fails and its dates stay reserved.
+
+## 6. Evidence integrity
+### 6.1 Architecture
+```
+engine account                recorder service                 outside the laptop
+engine  --records-->  chain (hash of previous, recorder time)  --hashes--> evidence repository (append-only branch)
+logs, runs.log, db    snapshots and hashes of the files        --copies--> private backup
+```
+The recorder chains each record as it arrives, and publishes the chain head to a separate repository whose branch forbids force push
+and deletion, using an identity no agent holds. GitHub's time on each publication bounds when the records existed.
+
+### 6.2 Requirements for VERIFIED (all of them; none is a fingerprint match)
+| Id | Requirement | Checked by |
+|---|---|---|
+| E1 | Windows accounts and folder permissions as in section 2, from before the start to the end | recorder samples; a refused-write test by each account |
+| E2 | No agent holds owner or recorder credentials or desktop control | **owner attestation**; only the merger's id is checkable |
+| E3 | Recorder chain without a gap whenever the engine ran | chain sequence against process events |
+| E4 | Publications present, unbroken and no further apart than the stated maximum | evidence repository history |
+| E5 | Logs, `runs.log`, database history and configuration history agree with the chain | recomputed hashes |
+| E6 | File change journal continuous | journal id and positions |
+| E7 | Recorder clock within a stated bound of GitHub's time at each publication | compared |
+| E8 | Gate and recorder run from reviewed commits | digests recorded; the gate's own is self-reported |
+
+Any one unmet or unknown: NOT VERIFIED. There is no waiver. VERIFIED means "against agents and accidents, resting on E2's attestation",
+and the gate prints that sentence with it.
+
+## 7. What remains unverifiable
+- Anything a malicious administrator does (excluded).
+- Whether E2's attestation is true.
+- Memory contents: a process changed in memory reports whatever it was changed to report.
+- That the engine's reporting code is correct. The recorder confirms files, not behaviour.
+- Records altered before they reach the recorder by something running as the engine account.
+- Windows, drivers, native system libraries and hardware.
+- That the market data was true; only which data the engine used.
+- That the owner read what was merged.
+- Another symbol for the same market (ETH/USDC) is a separate scope.
+
+## 8. Failure matrix
+P provenance, R results, I runtime identity, G integrity. "-" unaffected.
+
+| # | Case | P | R | I | G | Gate |
+|---|---|---|---|---|---|---|
+| 1 | Everything in order | EST | MET | MATCHED | VERIFIED | CONDITIONS MET |
+| 2 | Fingerprints match, no recorder | EST | MET | MATCHED | NOT | BLOCKED |
+| 3 | Today's engine | EST | MET | UNKNOWN | NOT | BLOCKED |
+| 4 | Merged late, by another id, or history broken | NOT | - | - | - | BLOCKED |
+| 5 | Overlaps a reservation | NOT | - | - | - | BLOCKED |
+| 6 | Missed candle or mismatch, window ended | - | NOT MET | - | - | NOT QUALIFIED |
+| 7 | Code, package, configuration or limits changed | - | - | CHANGED | - | NOT QUALIFIED |
+| 8 | The same, then reverted | - | - | CHANGED | - | NOT QUALIFIED |
+| 9 | Manual enable, disable or clearing, including an emergency | - | - | CHANGED | - | NOT QUALIFIED |
+| 10 | Urgent safety fix deployed | - | - | CHANGED | - | NOT QUALIFIED |
+| 11 | Restart, same identity | - | - | MATCHED | - | interruption: BLOCKED until accepted in the report |
+| 12 | Engine ran while the recorder was down | - | - | UNKNOWN | NOT | BLOCKED |
+| 13 | Laptop off: neither ran, journal continuous | - | downtime rules | - | - | per results |
+| 14 | Network down longer than the publication maximum | - | - | - | NOT | BLOCKED |
+| 15 | Journal wrapped or recreated | - | - | UNKNOWN | NOT | BLOCKED |
+| 16 | Permissions loosened or an account made administrator, seen | - | - | - | NOT | BLOCKED |
+| 17 | Records edited after they were chained | - | - | - | NOT | BLOCKED |
+| 18 | Disk lost, private backup intact | - | - | - | per E3 to E6 | per results |
+| 19 | Engine report and recorder disagree | - | - | CHANGED | - | NOT QUALIFIED |
+
+### Wrong result possible
+| # | Case | Would show | Why |
 |---|---|---|---|
-| U1 | Owner credential still reachable by an agent | ESTABLISHED | isolation is attested, not observable |
-| U2 | Owner merges unread, or the pull request changed just before | ESTABLISHED | GitHub records the act, not the understanding |
-| U3 | Logs, `runs.log` or database edited or rebuilt at the same path | MET | one computer holds the only copy, under its administrator |
-| U4 | Modified engine reports the baseline's identity | MATCHED | self-report |
-| U5 | Code swapped between reports and swapped back | MATCHED | sampling |
+| U1 | Agent still has an owner credential despite the attestation | EST, VERIFIED | E2 not observable |
+| U2 | Malicious administrator forges everything | CONDITIONS MET | excluded by the threat model |
+| U3 | Process memory altered, then restored | MATCHED | self-report |
+| U4 | Permissions loosened and restored between samples | VERIFIED | sampling |
+| U5 | Reporting bug states intended values instead of used ones | MATCHED | only tests and review guard this |
 | U6 | Gate run from modified code | anything | the checker checks itself |
-| U7 | Laptop clock wrong in a way the candle rules agree with | MET | no independent clock in the records |
-| U8 | Candles fetched later differ from those the bot saw | MET or NOT MET | the bot's inputs are not stored with a trusted time |
-| U9 | Same market under another symbol (ETH/USDC) avoids the reservation | ESTABLISHED | scope is by symbol, as decided |
-| U10 | Back-to-back windows approved, only the good one presented elsewhere | each correct | the gate lists them; it cannot make anyone read the list |
 
-Every row here still ends BLOCKED, because integrity is NOT VERIFIED.
+## 9. Path to qualification
+Each step needs its own approval. No step lowers a requirement above.
+1. Review this design.
+2. Separate agent GitHub identity; remove owner access from agent environments.
+3. Build reporting, recorder and gate on a branch, with tests for every row of section 8. Independent review.
+4. **After 22 January:** Windows accounts, release folder, recorder and evidence repository.
+5. Rehearsal that injects each failure and must produce the stated row. It is never qualification evidence.
+6. Freeze the release, merge the baseline, start the window. It cannot start before 22 January 2027 11:46:08 UTC, so it cannot end
+   before 21 February 2027; building and rehearsal will push both later.
 
-## 8. What integrity would need
-Not designed here. At least: records sent, from the start of the window, to storage that neither the engine's account nor any agent can
-alter; an observer of the running code separate from the engine; and a stated opponent. **Against agents and accidents this looks
-achievable. Against the computer's own administrator it is not, on one self-administered laptop.**
+A failed check in step 5 is fixed and rehearsed again; it is not accepted as a limitation.
 
-## 9. Open decisions
-1. Integrity threat model: agents and accidents, or also the owner? The second makes QUALIFIED permanently unreachable on this setup.
-2. Manual bot enable or disable and incident clearing: disqualifying (proposed), or recorded and reviewed?
-3. The approved downtime-v3 text gives the gap tool exit 0. Does decision 5 amend that, or apply to the qualification gate only
-   (proposed)? The 23 December tools are unchanged either way.
-4. Runtime reporting is new instrumentation, which you have deferred so far. Without it no window can reach MATCHED.
+## 10. Open decisions
+1. Is a VERIFIED that rests on an attestation (E2) acceptable? If not, no window can ever qualify.
+2. Publication maximum (E4) and clock bound (E7). No values are proposed; the rehearsal should supply measurements first.
+3. Confirm the extra invalidating actions in section 5.4.
+4. Accept the laptop changes in section 2, including no agent desktop control?
