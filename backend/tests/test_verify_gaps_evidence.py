@@ -1,11 +1,12 @@
 """What the gap checker's evidence proves, set beside what it says today. No acceptance policy is changed or approved here.
 
 CONFIRMED_RUNNER  the runner recorded its exit and its own next start, over 255 minutes apart inside the window, records in order, nothing
-               logged between, no other process left open. It proves that the RECORDED runner was down, not that no engine ran anywhere.
+               logged between, no other process left open. Version 3: not proof even of runner downtime, because a lost record cannot be detected.
 SUSPECTED      silence plus records that are incomplete. An outage over 255 minutes is possible and is not shown.
 CONTRADICTORY  records that disagree with each other or with the engine log.
 
-The classes are a proposal (docs/DOWNTIME_EVIDENCE_CLASSES.md). Where TODAY is FAILED for a class other than CONFIRMED_RUNNER, that is the
+The classes are the first proposal's labels for these records. Version 3 of docs/DOWNTIME_EVIDENCE_CLASSES.md confirms none of them.
+Where TODAY is FAILED for a class other than CONFIRMED_RUNNER, that is the
 behaviour awaiting the owner's decision, recorded here so that a change to it is visible. Synthetic records only."""
 import pytest
 from test_verify_gaps import BOT, T0, G, M, check, line, result
@@ -69,7 +70,7 @@ def test_what_the_checker_says_today(tmp_path, capsys, name):
 
 
 @pytest.mark.parametrize("name", [n for n, c in CASES.items() if c[0] == "CONFIRMED_RUNNER"])
-def test_proven_failure_is_reported_as_failure(tmp_path, capsys, name):
+def test_today_fails_a_recorded_stop(tmp_path, capsys, name):
     """Any new policy must keep these."""
     rc, out = run_case(tmp_path, capsys, name)
     assert rc == 1 and result(out) == "FAILED", out
@@ -85,7 +86,7 @@ def test_insufficient_evidence_never_passes(tmp_path, capsys, name):
 # ------------------------------------------------------------------ version 2 counterexamples, in the launcher's layout
 # name: (runs.log, {log file: bot lines}, window end, TODAY). Times are minutes from the window start. ("start", t, pid, file),
 # ("exit", t, pid), ("unreadable",). A line is a minute, (minute, "ERROR") or "?" for an unreadable time. Proposed results:
-# docs/DOWNTIME_EVIDENCE_CLASSES.md section 5. Only TODAY is asserted.
+# docs/DOWNTIME_EVIDENCE_CLASSES.md section 4. Only TODAY is asserted.
 LAYOUT = {
     "C1": ([('start', 0, 1, 'A'), ('exit', 1, 1), ('start', 401, 2, 'B')],
            {'A': [0], 'B': [401, 640]}, 700, ('FAILED', 1)),  # clean stop between two recorded runs
@@ -128,19 +129,19 @@ LAYOUT = {
     "T6": ([('start', 0, 1, 'A'), ('exit', 1, 1), ('start', 401, 2, 'B')],
            {'A': [0, '?'], 'B': [401, 640]}, 700, ('FAILED', 1)),  # unreadable bot-line time in the run that stopped, never recovered
     "T7": ([('start', 0, 1, 'A'), ('exit', 1, 1), ('start', 401, 2, 'B')],
-           {'A': [0], 'B': [401, 640, '?']}, 700, ('FAILED', 1)),  # unreadable bot-line time after the stop: stop still proven
+           {'A': [0], 'B': [401, 640, '?']}, 700, ('FAILED', 1)),  # unreadable bot-line time after a recorded stop
     "T8": ([('start', 0, 1, 'A'), ('exit', 1, 1), ('start', 401, 2, 'B'), ('unreadable',)],
-           {'A': [0], 'B': [401, 640]}, 700, ('FAILED', 1)),  # unreadable runs.log line after the stop: stop still proven
+           {'A': [0], 'B': [401, 640]}, 700, ('FAILED', 1)),  # unreadable runs.log line after a recorded stop
     "P1": ([('start', 0, 5, 'A'), ('exit', 100, 5), ('start', 105, 5, 'B'), ('exit', 300, 5), ('start', 701, 5, 'C')],
            {'A': [0, 100], 'B': [105, 300], 'C': [701, 900]}, 900, ('FAILED', 1)),  # same pid on consecutive clean runs
     "P2": ([('start', -900, 5, 'A'), ('start', -600, 5, 'B'), ('exit', 2, 5), ('start', 400, 5, 'C')],
-           {'A': [-890], 'B': [0, 1], 'C': [401]}, 600, ('FAILED', 1)),  # reused pid proves the run with no exit had ended
+           {'A': [-890], 'B': [0, 1], 'C': [401]}, 600, ('FAILED', 1)),  # reused pid shows the run with no exit had ended
     "P3": ([('start', -900, 5, 'A'), ('start', -600, 5, 'B'), ('exit', 2, 5), ('start', 400, 5, 'C')],
            {'A': [100], 'B': [0, 1], 'C': [401]}, 600, ('INDETERMINATE', 3)),  # the superseded run logs afterwards: the proof is wrong
     "P4": ([('start', 0, 5, 'A'), ('exit', 2, 5), ('start', 400, 5, 'C')],
            {'A': [0], 'B': [1], 'C': [401]}, 600, ('FAILED', 1)),  # two lines lost, pid reused, the lost run's log file remains
     "P5": ([('start', 0, 5, 'A'), ('exit', 2, 5), ('start', 400, 5, 'C')],
-           {'A': [0], 'C': [401]}, 600, ('FAILED', 1)),  # LIMITATION: the same with that log file gone
+           {'A': [0], 'C': [401]}, 600, ('FAILED', 1)),  # the same with that log file gone
     "O1": ([('start', 0, 1, 'A'), ('start', 1, 2, 'B'), ('exit', 2, 2), ('start', 400, 3, 'C')],
            {'A': [0], 'B': [1], 'C': [401]}, 600, ('FAILED', 1)),  # second run exits while the first still runs, then silence
     "O2": ([('start', 0, 1, 'A'), ('start', 100, 2, 'B'), ('exit', 101, 2), ('exit', 300, 1), ('start', 701, 3, 'C')],
@@ -177,6 +178,12 @@ LAYOUT = {
            {'A': [0], 'A.out': [], 'B': [401, 500], 'B.out': []}, 500, ('FAILED', 1)),  # the launcher's stdout file (.out.log) belongs to its run
     "R1": ([],
            {'A': [0, 240, 480]}, 500, ('VERIFIED', 0)),  # full coverage but no runs.log at all
+    "P6": ([('start', 0, 1, 'A'), ('exit', 2, 1), ('exit', 300, 3), ('start', 400, 2, 'C')],
+           {'A': [0, 1], 'C': [401]}, 600, ('FAILED', 1)),  # a lost run's exit record survives inside the silence
+    "P7": ([('start', 0, 1, 'A'), ('exit', 2, 1), ('start', 400, 2, 'C')],
+           {'A': [0, 1], 'C': [401]}, 600, ('FAILED', 1)),  # a run leaves no record and no log: identical to a genuine stop
+    "W1": ([('start', -100, 1, 'A'), ('exit', -20, 1), ('start', 1050, 2, 'B')],
+           {'A': [-30], 'B': [1100]}, 1000, ('FAILED', 1)),  # stopped across the whole window, no line inside it
 }
 
 
