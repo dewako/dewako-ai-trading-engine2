@@ -169,8 +169,8 @@ def test_a_baseline_that_was_never_committed_outside_git_or_missing_is_refused(t
         refused(*gate(capsys, path))
 
 
-@pytest.mark.parametrize("change", [dict(Qualification_Window="2026-12-31T00:00:00+00:00 to 2027-01-30T00:00:00+00:00"), dict(Database="/elsewhere.db"),
-                                    dict(Log_Directory="/elsewhere"), dict(Bot_Created="2027-01-05T00:00:00+00:00"),
+@pytest.mark.parametrize("change", [dict(Qualification_Window="2026-12-31T00:00:00+00:00 to 2027-01-30T00:00:00+00:00"), dict(Database=os.path.abspath("/elsewhere.db")),
+                                    dict(Log_Directory=os.path.abspath("/elsewhere")), dict(Bot_Created="2027-01-05T00:00:00+00:00"),
                                     dict(Log_UTC_Offset="4")])
 @pytest.mark.parametrize("commit_the_change", [True, False])
 def test_an_input_changed_after_the_start_is_refused(tmp_path, capsys, binance, change, commit_the_change):
