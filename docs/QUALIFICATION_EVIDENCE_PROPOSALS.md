@@ -46,4 +46,6 @@ Proposed procedure, per measure:
 | B4 | A missing restart before the window, with no later `exit` in `runs.log`, leaves every in-window line "contradicting", so the window cannot be VERIFIED. Accept that? | blocks | a rule for when earlier evidence closes the record |
 | B5 | Should entries out of order in `runs.log` also withdraw a FAILED, and should old ones count? | block VERIFIED anywhere in the file; FAILED still wins | narrower or wider blocking |
 
+Proposed evidence classes for B1, B2 and B5: [DOWNTIME_EVIDENCE_CLASSES.md](DOWNTIME_EVIDENCE_CLASSES.md).
+
 Related: [INSTRUMENTATION_PROPOSALS.md](INSTRUMENTATION_PROPOSALS.md) (A3, A4) and [LATENCY_SENSITIVITY_STUDY.md](LATENCY_SENSITIVITY_STUDY.md).

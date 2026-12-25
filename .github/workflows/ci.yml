@@ -168,9 +168,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "could not set the time zone" }
           python -c "import time, sys; sys.exit(0 if time.timezone == -14400 else 'local time is not UTC+4')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pytest -q -p no:cacheprovider --timeout=300 --timeout-method=thread test_verify_decisions.py test_verify_decisions_integration.py test_verify_decisions_counterexamples.py test_verify_decisions_policy.py test_verify_stop_threshold.py test_verify_gaps.py test_verify_risk.py --junitxml=../../win-verify.xml
+          python -m pytest -q -p no:cacheprovider --timeout=300 --timeout-method=thread test_verify_decisions.py test_verify_decisions_integration.py test_verify_decisions_counterexamples.py test_verify_decisions_policy.py test_verify_stop_threshold.py test_verify_gaps.py test_verify_gaps_evidence.py test_verify_risk.py --junitxml=../../win-verify.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python ../../scripts/assert_no_skips.py ../../win-verify.xml --min-tests 209 --require test_laptop_style_local_log_times_without_an_offset_argument
+          python ../../scripts/assert_no_skips.py ../../win-verify.xml --min-tests 237 --require test_laptop_style_local_log_times_without_an_offset_argument
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: process cleanup helper + crash matrix + crash/recovery, x3
         working-directory: backend/tests
