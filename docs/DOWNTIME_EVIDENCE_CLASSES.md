@@ -1,10 +1,58 @@
 # Downtime evidence: policy for independent review (version 3)
 
 **PROPOSAL. Direction conditionally approved on 25 December 2026. NOT APPROVED for implementation. NOT IMPLEMENTED.**
+Instrumentation is deferred, so **FAILED cannot be reached at all** under this policy.
 `verify_gaps.py` is unchanged.
 
 **The change from version 2: today's records can never give CONFIRMED RUNNER DOWNTIME, so under this policy they never give FAILED.**
 A long gap is INDETERMINATE and still blocks qualification. FAILED needs a new record format (section 3) that does not exist.
+
+## Definitions
+
+| Term | Meaning | Evidence | Can it be FAILED? |
+|---|---|---|---|
+| No-decision interval | over 255 minutes, by the written timestamps, with no qualifying decision line | engine logs | no: INDETERMINATE |
+| **Confirmed runner downtime** | over 255 minutes, within one boot, with no process launched by the recording runner alive, and no bot line logged | complete runner records (section 3), which do not exist | **the only meaning of FAILED** |
+| Engine-wide downtime | no Dewako engine of any origin running | **none**: a process started another way writes no record | never reported |
+
+FAILED is printed as "CONFIRMED RUNNER DOWNTIME; engine-wide downtime not established". It never means the engine was down everywhere.
+A running process is also not evidence that the bot was deciding, or that the exit monitor was protecting a position.
+
+## What VERIFIED establishes
+**Only this:** in the log files read, no interval between qualifying decision lines of this bot id, window edges included, is over 255
+minutes **by the timestamps written**, and the record checks of section 2 found no open fault or contradiction.
+
+It does **not** establish:
+
+| Not established | Probe | Today | This policy |
+|---|---|---|---|
+| Every 4h candle was evaluated | V1: lines 242 minutes apart skip a candle | VERIFIED | VERIFIED |
+| The engine ran continuously | V2: alive 1 minute in every 255 | VERIFIED | VERIFIED, 3 interruptions |
+| | V8: asleep between candles; the log is the same as a healthy engine's | VERIFIED | VERIFIED, no interruption |
+| The timestamps are true | V3: 8 hours down, clock set back 4 hours at restart | VERIFIED | VERIFIED, 1 interruption |
+| One engine made the decisions | V4: a second runner supplies them while the first only errors | VERIFIED | VERIFIED, no interruption |
+| No unrecorded engine started | V5: unrecorded log file in the window with no bot line | VERIFIED | VERIFIED, no interruption |
+| No interruption happened | V6: a restart's records and log are both lost | VERIFIED | VERIFIED, no interruption |
+| | V7: no `runs.log` | VERIFIED | INDETERMINATE |
+
+- A healthy engine writes a line only when the bar, outcome or detail changes: about one per candle, plus one after each restart. So the
+  255-minute rule has 15 minutes of slack and says nothing about the minutes between lines.
+- Also not established: which database, strategy version or parameters produced a line; that any trade or protective exit was executed;
+  that lines were not edited.
+- **V3 also passes the candle check.** The bot drops candles that its own clock says are unfinished, so stamps and candles stay
+  consistent with a clock that is behind. Only an outside time source could show it, and none is recorded.
+- A report must say "no interruption recorded", never "no interruption" or "ran continuously".
+
+### Gaps that could be narrowed (proposed, not adopted)
+| Change | Closes | Cost or limit |
+|---|---|---|
+| State that gap VERIFIED never qualifies without `verify_decisions.py --qualification` showing coverage COMPLETE (already required by the approved criteria) | V1 | none new; does not close V3 |
+| An unrecorded `engine*.log` dated inside the window makes it INDETERMINATE, even with no bot line | V5 | a launcher killed before writing `start` blocks the window |
+
+V2 depends on the owner refusing to accept the listed interruptions. V3, V4, V6 and V8 cannot be closed from the records that exist.
+
+The probes are synthetic and were run against today's checker and the throwaway model outside the repository. They are not committed
+tests. Candle results follow from the line's bar field and the rule in `verify_decisions.py`; that script was not run on them.
 
 ## 0. Applicability
 - A qualification window is judged by this policy only if its baseline document names this version **before the window starts**.
@@ -109,7 +157,7 @@ Two further assumptions cover all six:
 
 ### Across a reboot
 The uptime counter restarts, so only the wall clock measures a stop that spans a reboot, and a clock set forward would look like
-downtime. **Recommendation: FAILED only within one boot.** A power cut then stays INDETERMINATE (F7).
+downtime. **Approved in principle: FAILED only within one boot.** A stop spanning a reboot, including a power cut, stays INDETERMINATE (F7).
 
 The tolerance for comparing wall clock with uptime would be a new threshold. It is left for the owner and is not set here.
 
@@ -224,11 +272,12 @@ No current fixture in `test_verify_gaps.py` could give FAILED under this policy.
 exit 3, and each fixture needs the one-log-per-`start` layout. Nothing there is changed now, and the tests were not rebuilt or re-run
 against these rules.
 
-## 7. Decisions needed
-1. Accept that FAILED is unavailable until the records change? The alternative is to accept P7 as a possible false FAILED.
-2. FAILED only within one boot (F7)?
-3. Is the instrumentation worth building? Without it nothing is wrongly passed by this change; a real outage is reported as
-   INDETERMINATE instead of FAILED.
+## 7. Decisions
+Approved: existing records never give a confirmed FAILED; future FAILED only within one boot (in principle); instrumentation deferred;
+B3, B4, four interruption states for future windows; no `runs.log` means INDETERMINATE.
 
-Approved so far: B3, B4, four interruption states for future windows, no `runs.log` means INDETERMINATE. Windows event evidence is not
-part of this policy; see INSTRUMENTATION_PROPOSALS.md.
+Open:
+1. Accept VERIFIED as "no gap in logged decisions by written time", and nothing more?
+2. Adopt either change under "Gaps that could be narrowed"?
+
+Windows event evidence is not part of this policy; see INSTRUMENTATION_PROPOSALS.md.
