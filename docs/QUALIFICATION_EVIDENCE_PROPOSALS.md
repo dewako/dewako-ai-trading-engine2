@@ -37,4 +37,13 @@ Proposed procedure, per measure:
 | A6 | Say whether a gap that starts before the window counts from its own start | the approved text does not say; `verify_gaps.py` counts from the window start | counting the earlier part is stricter and uses pre-window logs |
 | A7 | Define window membership as "the candle closes after the start and not after the end" for every candle event | one rule for all tools | includes 3 h 46 min before the start and leaves the last 3 h 46 min to the gap check only |
 
+## Gap check: open policy questions (the code keeps the behaviour in the middle column until decided)
+| # | Question | Behaviour now | If changed |
+|---|---|---|---|
+| B1 | May an exit with no restart record FAIL the window when nothing is logged for over 255 minutes after it? | yes, counted to the first later line, the next `start` or the window's end | INDETERMINATE, still blocking |
+| B2 | Should a stop that the log contradicts be INDETERMINATE whatever its length? | counted up to the first line, so it can still FAIL | fewer FAILED, more INDETERMINATE |
+| B3 | Should a contradiction entirely before the window block a window with complete decisions? | no; a note is printed for a stop a pre-window line ends | stricter; old record faults would block the run |
+| B4 | A missing restart before the window, with no later `exit` in `runs.log`, leaves every in-window line "contradicting", so the window cannot be VERIFIED. Accept that? | blocks | a rule for when earlier evidence closes the record |
+| B5 | Should entries out of order in `runs.log` also withdraw a FAILED, and should old ones count? | block VERIFIED anywhere in the file; FAILED still wins | narrower or wider blocking |
+
 Related: [INSTRUMENTATION_PROPOSALS.md](INSTRUMENTATION_PROPOSALS.md) (A3, A4) and [LATENCY_SENSITIVITY_STUDY.md](LATENCY_SENSITIVITY_STUDY.md).

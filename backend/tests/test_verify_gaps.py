@@ -315,3 +315,10 @@ def test_an_engine_log_time_that_cannot_be_read_is_indeterminate(tmp_path, capsy
     broken = line(2).replace("2030-01-01", "2030-13-45")
     rc, out = check(tmp_path, capsys, [line(1), broken, line(241)], end=300)
     assert rc == 3 and result(out) == "INDETERMINATE" and "cannot be read" in out, out
+
+
+def test_a_pre_window_line_also_ends_a_paired_stop_that_reaches_into_the_window(tmp_path, capsys):
+    """The same rule as for a line inside the window: a contradicted record gives no FAILED, and the silent interval stays blocking."""
+    runs = [(-500, "exit pid 1 code 1"), (300, "start pid 2 log engine-1.log")]
+    rc, out = check(tmp_path, capsys, [line(-400), line(301), line(541)], end=600, runs=runs)
+    assert rc == 3 and result(out) == "INDETERMINATE" and "before the window" in out, out

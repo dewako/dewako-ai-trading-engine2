@@ -46,8 +46,8 @@ def _local(text: str, offset: float | None) -> dt.datetime:
 
 
 def read_logs(folder: str, bot: str, offset: float | None):
-    """[(time, outcome, detail)] for this bot, and the lines whose time runs backwards within their file."""
-    lines, backwards = [], []
+    """[(time, outcome, detail)] for this bot, the lines whose time runs backwards within their file, and those with no readable time."""
+    lines, backwards, unreadable = [], [], []
     for path in sorted(glob.glob(os.path.join(folder, "engine*.log"))):
         last = None
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -55,17 +55,22 @@ def read_logs(folder: str, bot: str, offset: float | None):
                 m = V.LINE.match(text.rstrip("\n"))
                 if not m or m.group(2) != bot or m.group(3) == "-":
                     continue
-                at = _local(text[:23], offset)
+                try:
+                    at = _local(text[:23], offset)
+                except ValueError:
+                    unreadable.append(f"{os.path.basename(path)}: the time of a bot line cannot be read: {text[:23]!r}")
+                    continue
                 if last is not None and at < last:
                     backwards.append(f"{os.path.basename(path)}: {text[:23]} comes after a later time")
                 last = at
                 lines.append((at, m.group(4), m.group(5) or ""))
-    return sorted(lines, key=lambda x: x[0]), backwards
+    return sorted(lines, key=lambda x: x[0]), backwards, unreadable
 
 
 def recorded_stops(folder: str, offset: float | None) -> tuple[list[tuple[dt.datetime, dt.datetime | None]], list[str]]:
-    """(exit, next start or None) from runs.log, and the lines of it that cannot be read."""
-    out, down, unreadable = [], None, []
+    """(exit, next start or None) from runs.log, and what cannot be relied on in it. A second exit with no start between ends the first
+    pair: the engine must have run again, its start record is missing, and the second exit starts a stop of its own."""
+    out, down, unreadable, last = [], None, [], None
     path = os.path.join(folder, "runs.log")
     if not os.path.isfile(path):
         return out, unreadable
@@ -81,7 +86,13 @@ def recorded_stops(folder: str, offset: float | None) -> tuple[list[tuple[dt.dat
             except ValueError:
                 unreadable.append(f"runs.log line cannot be read: {text.strip()[:80]!r}")
                 continue
+            if last is not None and at < last:
+                unreadable.append(f"runs.log times out of order: {part[0][:40]} comes after a later time")
+            last = at
             if part[1] == "exit":
+                if down is not None and at > down:
+                    out.append((down, at))
+                    down = None
                 down = down or at
             elif down is not None:
                 out.append((down, at))
@@ -108,35 +119,56 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
     if a.qualification == any(bounds) or (not a.qualification and not all(bounds)):
         print("nothing verified: give either --qualification, or both --window-start and --window-end")
         return 2
-    since, until = (V._utc(x) for x in (V.QUALIFICATION_WINDOW if a.qualification else bounds))
+    try:
+        since, until = (V._utc(x) for x in (V.QUALIFICATION_WINDOW if a.qualification else bounds))
+    except ValueError as e:
+        print(f"nothing verified: a window bound cannot be read: {e}")
+        return 2
+    if a.log_utc_offset is not None and not -24 < a.log_utc_offset < 24:
+        print(f"nothing verified: --log-utc-offset {a.log_utc_offset:g} is not an offset in hours")
+        return 2
     now = now or dt.datetime.now(UTC)
+    if until <= since:
+        print(f"nothing verified: the window does not end after it starts ({since.isoformat()} to {until.isoformat()})")
+        return 2
+    if now <= since:
+        print(f"nothing verified: the window has not started (it starts {since.isoformat()})")
+        return 2
     end = min(until, now)
-    lines, backwards = read_logs(a.logs, a.bot, a.log_utc_offset)
+    lines, backwards, bad_lines = read_logs(a.logs, a.bot, a.log_utc_offset)
     inside = [x for x in lines if since <= x[0] <= end]
     decided = [(at, outcome) for at, outcome, detail in inside if V.is_decision(outcome, detail)]
     decisions = [at for at, _ in decided]
     other = [(at, outcome, detail) for at, outcome, detail in inside if not V.is_decision(outcome, detail)]
     edges = [since, *decisions, end]
     long_gaps = [(x, y) for x, y in zip(edges, edges[1:]) if y - x > LIMIT]
-    down = []
+    down, cut_before = [], []
     stops, unreadable = recorded_stops(a.logs, a.log_utc_offset)
+    unreadable += bad_lines
     for stop, start in stops:
         during = [at for at, _, _ in inside if stop + SECOND < at and (start is None or at < start)]
         if during:
             unreadable.append(f"log lines contradict runs.log: {len(during)} line(s) while the engine is recorded as stopped since "
                               f"{stop.isoformat()}")
         x = max(stop, since)
-        # any later line, decision or not, shows the engine running: the recorded stop is established only up to it
-        y = min([t for t in (start, end) if t is not None] + [t for t in decisions if t > stop] + during)
+        # any later line, decision or not, shows the engine running: the recorded stop is established only up to it. That includes a
+        # line before the window, which is evidence about the state at the window's start; no time before the window is counted
+        later = next((at for at, _, _ in lines if stop + SECOND < at and (start is None or at < start)), None)
+        if later is not None and later < since:
+            cut_before.append(f"recorded stop of {stop.isoformat()}: a line before the window ({later.isoformat()}) shows the engine "
+                              "running again; it is not carried into the window")
+        y = min([t for t in (start, end, later) if t is not None] + [t for t in decisions if t > stop])
         if y - x > LIMIT:
             down.append((x, y))
-    if end <= since or (not inside and not down):
+    if not inside and not down:
         print(f"nothing verified: no log line of bot {a.bot} between {since.isoformat()} and {end.isoformat()}")
         return 2
 
     print(f"gap check of bot {a.bot}: {since.isoformat()} to {until.isoformat()} (UTC), checked up to {end.isoformat()}")
     kinds = ", ".join(f"{k} {n}" for k, n in sorted(collections.Counter(o for _, o in decided).items()))
     print(f"DECISIONS LOGGED: {len(decisions)}{f' ({kinds})' if kinds else ''}; a logged decision is not evidence of execution")
+    for text in cut_before:
+        print(f"  {text}")
     for x, y in down:
         print(f"  engine recorded as stopped {x.isoformat()} to {y.isoformat()}: {_minutes(y - x)}")
     for x, y in long_gaps:

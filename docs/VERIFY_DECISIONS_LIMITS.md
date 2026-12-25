@@ -95,9 +95,15 @@ Each reported candle shows `decision` (the bot completed an evaluation) apart fr
   other line do not count and are printed as operational evidence.
 - VERIFIED rests on the log being complete and genuine. Times are local, without a zone; give `--log-utc-offset` elsewhere. A wrong
   offset shifts every time and cannot be detected.
-- A recorded stop is counted only up to the first line the bot logs after it, of any kind: that line shows the engine was running.
+- A recorded stop is counted only up to the first line the bot logs after it, of any kind, including a line before the window: that line
+  shows the engine was running. No time before the window is counted. A second `exit` with no `start` between also ends the first stop.
 - FAILED only when `runs.log` shows the engine stopped for more than 255 minutes. A crash without an exit line gives INDETERMINATE.
-- No decision at all, an unreadable `runs.log` line, or lines logged while `runs.log` says stopped give INDETERMINATE.
+- No decision at all, an unreadable `runs.log` line or bot-line time, `runs.log` entries out of order (anywhere in the file), or lines
+  logged in the window while `runs.log` says stopped give INDETERMINATE. FAILED still takes precedence over these.
+- Missing restart record with no line of any kind after the exit: the stop is counted to the next `start` or the window's end (B1).
+- Only the engine's own lines are read; a line from a second, manually started engine would end a stop in the same way (B2).
+- Unreadable or impossible window bounds and UTC offsets exit 2, "nothing verified". `verify_decisions.py` and `verify_risk.py` still stop
+  with a traceback and exit 1 on an unreadable bound.
 - A gap that begins before the window is counted only from the window's start (proposal A6).
 
 ## Sizing and refusal check (`verify_risk.py`)
