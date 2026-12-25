@@ -14,6 +14,8 @@ RUN pip install -r requirements.txt -c constraints-test.txt
 RUN useradd --system --uid 10001 dewako && mkdir /state && chown dewako /state
 
 FROM base AS test
+# git is for test_verify_qualification.py only: the qualification gate asks git when a baseline was committed. Not in production.
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 COPY dewako ./dewako
 COPY tests ./tests
 USER dewako
