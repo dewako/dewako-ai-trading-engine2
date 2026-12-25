@@ -31,7 +31,8 @@ All of:
 `runs.log` nor `engine*.log`. The report says "engine-wide downtime not established".
 
 ### SUSPECTED DOWNTIME, records incomplete
-Over 255 minutes of silence that conditions 1 to 6 do not confirm. INDETERMINATE.
+Over 255 minutes without a logged decision that conditions 1 to 6 do not confirm, whether or not any record mentions it. INDETERMINATE.
+A missing `exit` or `start` is incomplete, not by itself contradictory.
 
 ### CONTRADICTORY EVIDENCE
 A bot line while the runner is recorded as stopped (including when no later `start` exists); an `exit` that does not match the last
@@ -64,44 +65,42 @@ Window starts at minute 0. `S1@0` is `start pid 1` at minute 0, `X1@1` is `exit 
 unless marked. "Now" is 10 minutes after the window end. "Stop" is the confirmed duration in minutes; "Int." counts interruptions.
 "Today" is `RESULT / exit code` from the current checker.
 
-| # | Case | runs.log, in file order | Bot log lines at | End | RESULT | Stop | Int. | Exit | Today |
-|---|---|---|---|---|---|---|---|---|---|
-| C1 | paired_stop | S1@0, X1@1, S2@401 | 0, 401, 640 | 700 | FAILED | 400 | 1 | 1 | FAILED / 1 |
-| C2 | paired_stop_spanning_window_start | S1@-900, X1@-200, S2@300 | -210, 301, 541 | 600 | FAILED | 300 | 1 | 1 | FAILED / 1 |
-| C3 | paired_stop_spanning_window_end | S1@0, X1@100, S2@505 | 0, 99 | 500 | FAILED | 400 | 1 | 1 | FAILED / 1 |
-| C4 | paired_stop_of_256_minutes | S1@0, X1@10, S2@266 | 0, 10, 266, 500 | 500 | FAILED | 256 | 1 | 1 | FAILED / 1 |
-| C5 | confirmed_stop_wins_over_a_later_contradiction | S1@0, X1@1, S2@401, X2@500, S3@805 | 0, 401, 600 | 800 | FAILED | 400 | 2 | 1 | FAILED / 1 |
-| N1 | clean_window | S1@-10 | 0, 240, 480 | 500 | VERIFIED | - | 0 | 0 | VERIFIED / 0 |
-| N2 | short_restart_is_still_an_interruption | S1@0, X1@100, S2@105 | 0, 100, 105, 300, 500 | 500 | VERIFIED | - | 1 | 3 | VERIFIED / 0 |
-| N3 | paired_stop_of_exactly_255_minutes | S1@0, X1@10, S2@265 | 0, 10, 265, 500 | 500 | VERIFIED | - | 1 | 3 | VERIFIED / 0 |
-| B3 | contradiction_closed_before_the_window | S1@-900, X1@-500, S2@-10 | -400, 1, 241, 481 | 500 | VERIFIED | - | 0 | 0 | VERIFIED / 0 |
-| B4 | no_start_record_for_the_engine_logging_in_the_window | S1@-900, X1@-500 | -400, 1, 241, 481 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
-| S1 | exit_then_silence | S1@0, X1@2 | 0, 1 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| S2 | exit_then_line_without_start_record | S1@0, X1@2 | 1, 402, 640 | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| S3 | exit_before_window_then_late_first_line | S1@-900, X1@-500 | 300, 540 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| S4 | start_without_exit | S1@0, S2@499 | 0, 500 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
-| S5 | silence_without_any_record | none | 0, 500 | 500 | INDETERMINATE | - | 0 | 3 | INDETERMINATE / 3 |
-| S6 | exit_with_no_opening_start | X1@1, S2@399 | 0, 400 | 400 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| S7 | first_cycle_after_a_missing_exit | S1@-900, S2@-600, X2@2, S3@400 | 0, 1, 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| X1 | exit_of_a_second_process_while_first_never_exited | S1@0, S2@1, X2@2 | 1 | 600 | INDETERMINATE | - | 2 | 3 | FAILED / 1 |
-| X2 | the_same_followed_by_a_restart | S1@0, S2@1, X2@2, S3@400 | 1, 401 | 600 | INDETERMINATE | - | 2 | 3 | FAILED / 1 |
-| X3 | exit_pid_does_not_match | S1@0, X7@2, S3@400 | 1, 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| X4 | two_exits_without_a_start_between | X1@10, X2@500, S3@900 | 0, 5, 901 | 1000 | INDETERMINATE | - | 2 | 3 | FAILED / 1 |
-| X5 | line_during_stop_early | S1@0, X1@1, S2@805 | 0, 60(ERROR) | 800 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 |
-| X6 | line_during_stop_after_300_minutes | S1@0, X1@1, S2@805 | 0, 300 | 800 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| X7 | out_of_order_making_a_long_stop | S1@0, X1@100, S3@510, X3@500, S2@110 | 1, 99, 511 | 600 | INDETERMINATE | - | 2 | 3 | FAILED / 1 |
-| X8 | genuine_triple_in_a_file_out_of_order_elsewhere | S9@-400, X9@-410, S1@0, X1@1, S2@401 | 0, 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| B6 | record_fault_closed_before_the_window | S1@-900, X7@-800, S2@-700 | 0, 240, 480 | 500 | VERIFIED | - | 0 | 0 | VERIFIED / 0 |
-| X9 | unreadable_runs_log_line_beside_a_genuine_triple | S1@0, X1@1, S2@401, unreadable line | 0, 401, 640 | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| X10 | unreadable_bot_line_time_beside_a_genuine_triple | S1@0, X1@1, S2@401 | 0, 401, 640, unreadable time | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
-| X11 | bot_line_times_backwards_beside_a_genuine_triple | S1@0, X1@1, S2@401 | 0, 401, 640, 500 | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 |
+| # | Case | runs.log, in file order | Bot log lines at | End | RESULT | Stop | Int. | Exit | Today | Labels printed |
+|---|---|---|---|---|---|---|---|---|---|---|
+| C1 | paired_stop | S1@0, X1@1, S2@401 | 0, 401, 640 | 700 | FAILED | 400 | 1 | 1 | FAILED / 1 | CONFIRMED |
+| C2 | paired_stop_spanning_window_start | S1@-900, X1@-200, S2@300 | -210, 301, 541 | 600 | FAILED | 300 | 1 | 1 | FAILED / 1 | CONFIRMED |
+| C3 | paired_stop_spanning_window_end | S1@0, X1@100, S2@505 | 0, 99 | 500 | FAILED | 400 | 1 | 1 | FAILED / 1 | CONFIRMED |
+| C4 | paired_stop_of_256_minutes | S1@0, X1@10, S2@266 | 0, 10, 266, 500 | 500 | FAILED | 256 | 1 | 1 | FAILED / 1 | CONFIRMED |
+| C5 | confirmed_stop_wins_over_a_later_contradiction | S1@0, X1@1, S2@401, X2@500, S3@805 | 0, 401, 600 | 800 | FAILED | 400 | 2 | 1 | FAILED / 1 | CONFIRMED; CONTRADICTORY: line while stopped |
+| N1 | clean_window | S1@-10 | 0, 240, 480 | 500 | VERIFIED | - | 0 | 0 | VERIFIED / 0 | - |
+| N2 | short_restart_is_still_an_interruption | S1@0, X1@100, S2@105 | 0, 100, 105, 300, 500 | 500 | VERIFIED | - | 1 | 3 | VERIFIED / 0 | - |
+| N3 | paired_stop_of_exactly_255_minutes | S1@0, X1@10, S2@265 | 0, 10, 265, 500 | 500 | VERIFIED | - | 1 | 3 | VERIFIED / 0 | - |
+| B3 | contradiction_closed_before_the_window | S1@-900, X1@-500, S2@-10 | -400, 1, 241, 481 | 500 | VERIFIED | - | 0 | 0 | VERIFIED / 0 | note: closed record fault |
+| B4 | no_start_record_for_the_engine_logging_in_the_window | S1@-900, X1@-500 | -400, 1, 241, 481 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 | CONTRADICTORY: line while stopped |
+| S1 | exit_then_silence | S1@0, X1@2 | 0, 1 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 599 |
+| S2 | exit_then_line_without_start_record | S1@0, X1@2 | 1, 402, 640 | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 401; CONTRADICTORY: line while stopped |
+| S3 | exit_before_window_then_late_first_line | S1@-900, X1@-500 | 300, 540 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 300; CONTRADICTORY: line while stopped |
+| S4 | start_without_exit | S1@0, S2@499 | 0, 500 | 500 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 | SUSPECTED 500 |
+| S5 | silence_without_any_record | none | 0, 500 | 500 | INDETERMINATE | - | 0 | 3 | INDETERMINATE / 3 | SUSPECTED 500 |
+| S6 | exit_with_no_opening_start | X1@1, S2@399 | 0, 400 | 400 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 400; CONTRADICTORY: unmatched exit |
+| S7 | first_cycle_after_a_missing_exit | S1@-900, S2@-600, X2@2, S3@400 | 0, 1, 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 400 |
+| X1 | exit_of_a_second_process_while_first_never_exited | S1@0, S2@1, X2@2 | 1 | 600 | INDETERMINATE | - | 2 | 3 | FAILED / 1 | SUSPECTED 599 |
+| X2 | the_same_followed_by_a_restart | S1@0, S2@1, X2@2, S3@400 | 1, 401 | 600 | INDETERMINATE | - | 2 | 3 | FAILED / 1 | SUSPECTED 400 |
+| X3 | exit_pid_does_not_match | S1@0, X7@2, S3@400 | 1, 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 400; CONTRADICTORY: unmatched exit |
+| X4 | two_exits_without_a_start_between | X1@10, X2@500, S3@900 | 0, 5, 901 | 1000 | INDETERMINATE | - | 2 | 3 | FAILED / 1 | SUSPECTED 896; CONTRADICTORY: unmatched exit, two exits |
+| X5 | line_during_stop_early | S1@0, X1@1, S2@805 | 0, 60(ERROR) | 800 | INDETERMINATE | - | 1 | 3 | INDETERMINATE / 3 | SUSPECTED 800; CONTRADICTORY: line while stopped |
+| X6 | line_during_stop_after_300_minutes | S1@0, X1@1, S2@805 | 0, 300 | 800 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 300, 500; CONTRADICTORY: line while stopped |
+| X7 | out_of_order_making_a_long_stop | S1@0, X1@100, S3@510, X3@500, S2@110 | 1, 99, 511 | 600 | INDETERMINATE | - | 2 | 3 | FAILED / 1 | SUSPECTED 412; CONTRADICTORY: runs.log order/read |
+| X8 | genuine_triple_in_a_file_out_of_order_elsewhere | S9@-400, X9@-410, S1@0, X1@1, S2@401 | 0, 401 | 600 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 401; CONTRADICTORY: runs.log order/read |
+| B6 | record_fault_closed_before_the_window | S1@-900, X7@-800, S2@-700 | 0, 240, 480 | 500 | VERIFIED | - | 0 | 0 | VERIFIED / 0 | note: closed record fault |
+| X9 | unreadable_runs_log_line_beside_a_genuine_triple | S1@0, X1@1, S2@401, unreadable line | 0, 401, 640 | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 401; CONTRADICTORY: runs.log order/read |
+| X10 | unreadable_bot_line_time_beside_a_genuine_triple | S1@0, X1@1, S2@401 | 0, 401, 640, unreadable time | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 401; CONTRADICTORY: log time |
+| X11 | bot_line_times_backwards_beside_a_genuine_triple | S1@0, X1@1, S2@401 | 0, 401, 640, 500 | 700 | INDETERMINATE | - | 1 | 3 | FAILED / 1 | SUSPECTED 401; CONTRADICTORY: log time |
 
-Required output, besides the above:
-- every confirmed case: `CONFIRMED RUNNER DOWNTIME` and `engine-wide downtime not established`;
-- S1 to S7: `SUSPECTED DOWNTIME` where a silence over 255 minutes is shown, and never `CONFIRMED`;
-- S2, S3, X cases and B4: `CONTRADICTORY` with the reason (S2 and S3 show a line without a start record);
-- B3 and B6: a note naming the closed record fault, and no `CONTRADICTORY`;
-- every case with interruptions: `INTERRUPTIONS: n UNEXPLAINED` with the time of each.
+**Labels column.** CONFIRMED means the line `CONFIRMED RUNNER DOWNTIME ... engine-wide downtime not established`. SUSPECTED gives the
+minutes of each interval between logged decisions (window edges included) over 255 that no confirmed stop accounts for. CONTRADICTORY
+gives the reason. A case can carry both. Every case with interruptions also prints `INTERRUPTIONS: n UNEXPLAINED` with each time.
+The S and X numbers group the cases; the label, not the letter, is the expectation.
 
 ## 6. Existing tests that would change
 12 tests in `test_verify_gaps.py`. Their fixtures have no opening `start` record, so none of their stops meets condition 1. An earlier
