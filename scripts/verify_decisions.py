@@ -811,8 +811,18 @@ def main(argv=None, now: dt.datetime | None = None) -> int:
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args(argv)
     now = now or dt.datetime.now(dt.timezone.utc)
-    since = _utc(a.since) if a.since else None
-    until = _utc(a.until) if a.until else None
+    try:                                                # exit 1 means MISMATCH, so unusable input must end here with 2
+        since = _utc(a.since) if a.since is not None else None
+        until = _utc(a.until) if a.until is not None else None
+    except ValueError as e:
+        print(f"nothing verified: a window bound cannot be read: {e}")
+        return 2
+    if since and until and until < since:
+        print(f"nothing verified: the interval ends before it starts ({since.isoformat()} to {until.isoformat()})")
+        return 2
+    if a.log_utc_offset is not None and not -24 < a.log_utc_offset < 24:
+        print(f"nothing verified: --log-utc-offset {a.log_utc_offset:g} is not an offset in hours")
+        return 2
     if a.qualification:
         if since or until:
             print("nothing verified: --qualification sets the interval; do not give --since or --until with it")

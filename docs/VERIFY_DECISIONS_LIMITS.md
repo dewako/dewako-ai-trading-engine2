@@ -102,8 +102,9 @@ Each reported candle shows `decision` (the bot completed an evaluation) apart fr
   logged in the window while `runs.log` says stopped give INDETERMINATE. FAILED still takes precedence over these.
 - Missing restart record with no line of any kind after the exit: the stop is counted to the next `start` or the window's end (B1).
 - Only the engine's own lines are read; a line from a second, manually started engine would end a stop in the same way (B2).
-- Unreadable or impossible window bounds and UTC offsets exit 2, "nothing verified". `verify_decisions.py` and `verify_risk.py` still stop
-  with a traceback and exit 1 on an unreadable bound.
+- Unreadable or impossible window bounds and UTC offsets exit 2, "nothing verified". The same holds in `verify_decisions.py` and
+  `verify_risk.py`, where exit 1 is a verdict (MISMATCH, CONTRADICTED). Other unexpected errors, such as a damaged candle file in
+  `verify_decisions.py`, can still end with a traceback and exit 1.
 - A gap that begins before the window is counted only from the window's start (proposal A6).
 
 ## Sizing and refusal check (`verify_risk.py`)

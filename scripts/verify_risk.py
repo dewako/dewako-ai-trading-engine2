@@ -259,8 +259,15 @@ def main(argv: list[str] | None = None) -> int:
     if a.qualification == any(bounds) or (not a.qualification and not all(bounds)):
         print("nothing verified: give either --qualification, or both --window-start and --window-end")
         return 2
-    start, end = (V._utc(x) for x in (V.QUALIFICATION_WINDOW if a.qualification else bounds))
-    since = V._utc(a.opening_at)
+    try:                                                # exit 1 means CONTRADICTED, so unusable input must end here with 2
+        start, end = (V._utc(x) for x in (V.QUALIFICATION_WINDOW if a.qualification else bounds))
+        since = V._utc(a.opening_at)
+    except ValueError as e:
+        print(f"nothing verified: a window bound or the opening time cannot be read: {e}")
+        return 2
+    if end <= start:
+        print(f"nothing verified: the window does not end after it starts ({start.isoformat()} to {end.isoformat()})")
+        return 2
     try:
         books = Records(a.db, a.bot)
         if a.candles_json:
