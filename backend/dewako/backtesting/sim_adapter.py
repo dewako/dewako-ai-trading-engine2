@@ -115,6 +115,7 @@ class _Open:
     seq: int
     filled: float = 0.0
     cost: float = 0.0           # sum of price x quantity of fills (for the average price)
+    fee: float = 0.0            # sum of the fees of the fills; reported on the order, as the paper exchange does
     status: OrderStatus = OrderStatus.NEW
     note: str = ""
 
@@ -219,6 +220,7 @@ class SimulatedExchange(ExchangeAdapter):
             self.holdings[o.req.symbol] = self.holdings.get(o.req.symbol, 0.0) - qty
         o.filled += qty
         o.cost += price * qty
+        o.fee += fee
         self._bar_used[used_key] = self._bar_used.get(used_key, 0.0) + qty
         o.status = OrderStatus.FILLED if o.req.quantity - o.filled <= self.cfg.step_size / 2 else OrderStatus.PARTIAL
         if o.status is OrderStatus.FILLED:
@@ -285,7 +287,8 @@ class SimulatedExchange(ExchangeAdapter):
     def _as_order(self, o: _Open) -> Order:
         avg = o.cost / o.filled if o.filled > 0 else None
         return Order(exchange_order_id=o.exchange_order_id, client_order_id=o.req.client_order_id, symbol=o.req.symbol, side=o.req.side,
-                     type=o.req.type, quantity=o.req.quantity, filled=o.filled, price=avg, status=o.status, timestamp=o.accepted_at)
+                     type=o.req.type, quantity=o.req.quantity, filled=o.filled, price=avg, status=o.status, timestamp=o.accepted_at,
+                     fee=o.fee if o.filled > 0 else None)
 
     async def create_order(self, req: OrderRequest) -> Order:
         self._check_up()

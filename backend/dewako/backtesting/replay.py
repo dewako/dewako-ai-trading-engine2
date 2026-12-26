@@ -39,6 +39,7 @@ from dewako.execution.validation import QuoteGuardConfig
 from dewako.market_data.timeframes import seconds as timeframe_seconds
 from dewako.persistence.db import Database
 from dewako.risk.engine import RiskEngine, RiskLimits
+from dewako.risk.limits_store import RiskLimitsStore
 from dewako.risk.state import RiskStateStore
 from dewako.runtime.bot_runner import BotConfig, BotRunner
 from dewako.safety.controller import SafetyController
@@ -46,6 +47,8 @@ from dewako.strategies import base, library  # noqa: F401  (library registers th
 
 SCOPE = "PAPER"
 EXCHANGE = "sim"
+# Recorded with every run. Runs without it (model 1) counted the loss streak before fees and sized to the hard caps: not comparable.
+REPLAY_MODEL = 2
 _NUDGE = 1e-12
 
 
@@ -90,7 +93,7 @@ class ReplayConfig:
         return dataclasses.replace(self.sim, bar_seconds=float(_bar_seconds(self.timeframe)))
 
     def record(self) -> dict[str, Any]:
-        return {"strategy": self.strategy, "version": self.version, "symbol": self.symbol, "timeframe": self.timeframe,
+        return {"replay_model": REPLAY_MODEL, "strategy": self.strategy, "version": self.version, "symbol": self.symbol, "timeframe": self.timeframe,
                 "initial_cash": self.initial_cash, "lookback": self.lookback, "state_source": self.state_source, "streak_reset": self.streak_reset, "max_hold_seconds": self.max_hold_seconds,
                 "trade_from": self.trade_from.isoformat() if self.trade_from else None,
                 "sim": {k: (v if not isinstance(v, tuple) else [[a.isoformat(), b.isoformat()] for a, b in v])
@@ -149,12 +152,15 @@ class _Run:
         safety = SafetyController(db)
         self.risk_state = RiskStateStore(db)
         self.risk_state.init_scope(SCOPE, cfg.initial_cash)
-        limits = cfg.limits or RiskLimits()
+        # The runtime's own rule: hard caps for the Execution Engine, the slightly smaller sizing limits for the Risk Engine.
+        limits_store = RiskLimitsStore(db)
+        if cfg.limits is not None:
+            limits_store.set(cfg.limits, actor={"username": "replay"})
         self.engine = ExecutionEngine(db, safety, {EXCHANGE: self.sim}, quote_guard=cfg.quote_guard, clock=self.clock,
-                                      limits=limits, risk_state=self.risk_state)
+                                      limits=limits_store.hard_caps(), risk_state=self.risk_state)
         self.monitor = ExitMonitor(self.engine, RiskEngine(), clock=self.clock, max_hold_seconds=cfg.max_hold_seconds)
         self._i = 0                                  # index of the first candle NOT yet closed for the strategy
-        self.runner = BotRunner(self.engine, RiskEngine(limits), self.risk_state, self._state, clock=self.clock)
+        self.runner = BotRunner(self.engine, RiskEngine(limits_store.sizing_limits()), self.risk_state, self._state, clock=self.clock)
         self.bot = BotConfig("replay", cfg.strategy, cfg.version, cfg.symbol, cfg.timeframe, "PAPER", EXCHANGE)
         self.equity: list[tuple[datetime, float]] = []
         self.ticks: dict[str, int] = {}
