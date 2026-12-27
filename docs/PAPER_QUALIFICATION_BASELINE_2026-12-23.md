@@ -92,3 +92,23 @@ The owner's approval above predates this list, so it does not record acceptance 
 ## During the window
 No `-Action setup`, `git pull`, limit change, parameter change or balance reset on the laptop. Restarts, outages and interventions are
 recorded in this file.
+
+## Events during the window
+
+### Outage, 27 December 2026
+Source: output pasted by the owner from the laptop on 27 Dec, 23:06 to 23:10 Asia/Dubai. Wording approved by the owner at 23:12.
+The owner also decided to continue the 30-day run. The window dates are unchanged.
+
+```
+Outage, 27 December 2026 (times Asia/Dubai)
+Cause: owner reports an internet problem. Engine logs show AllProvidersFailed.
+No decision: from before 04:41 to 22:54 (more than 18 hours).
+Candles closing 08:00, 12:00 and 16:00: MISSED.
+Candle closing 20:00: evaluated late, at 22:54.
+Automatic watchdog restarts: 08:59, 13:19, 17:39, 21:59.
+Owner intervention: moved to cellular and restarted; engine starts at 22:35, 22:51, 22:53.
+Sleep/wake events: 22:29 and 22:56.
+Open positions: none at the 23:07 check; the bot has never traded.
+Verify (to bar 27 Dec 12:00 UTC): 258 MATCH, 1 NEAR, 6 MISSED (3 are the November freeze), 0 MISMATCH.
+Assessment: the 255-minute gap criterion was not met. No waiver is applied.
+```
